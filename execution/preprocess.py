@@ -173,6 +173,61 @@ def normalize_cxr_to_rgb(
     return rgb
 
 
+def resize_lossless_aspect_image(
+    pil_img: Image.Image,
+    max_dim: int = 512,
+) -> tuple[Image.Image, int, int]:
+    """
+    Resizes an in-memory PIL Image proportionally so its long side equals `max_dim`
+    (scaling smaller inputs up too; leaves images already at long side `max_dim` unchanged),
+    preserving aspect ratio and 16-bit dynamic range without contrast normalization or padding.
+    Returns: (resized_pil_img, new_w, new_h)
+    """
+    arr = np.asarray(pil_img)
+    h, w = arr.shape[:2]
+    scale = min(max_dim / max(w, 1), max_dim / max(h, 1))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+
+    if (new_w, new_h) == (w, h):
+        return pil_img, w, h
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    if arr.dtype == np.uint16 or pil_img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
+        if arr.ndim == 3:
+            arr = arr[..., 0]
+        f_img = Image.fromarray(arr.astype(np.float32), mode="F")
+        resized = np.clip(
+            np.round(np.asarray(f_img.resize((new_w, new_h), resample))),
+            0,
+            65535,
+        ).astype(np.uint16)
+        return Image.fromarray(resized), new_w, new_h
+
+    return pil_img.resize((new_w, new_h), resample), new_w, new_h
+
+
+def resize_dicom_float32_aspect(
+    path: str | os.PathLike[str],
+    max_dim: int = 512,
+) -> tuple[Image.Image, int, int]:
+    """
+    Loads a DICOM pixel array via `_load_dicom_float32` and resizes its long side
+    to `max_dim` in `float32` without rounding to integers.
+    Note: DICOM inputs were not part of the PNG training cache.
+    """
+    arr_f = _load_dicom_float32(Path(path))
+    h, w = arr_f.shape[:2]
+    scale = min(max_dim / max(w, 1), max_dim / max(h, 1))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    f_img = Image.fromarray(arr_f, mode="F")
+    if (new_w, new_h) != (w, h):
+        resample = getattr(Image, "Resampling", Image).BILINEAR
+        f_img = f_img.resize((new_w, new_h), resample)
+    return f_img, new_w, new_h
+
+
 def save_lossless_aspect_image(
     pil_img: Image.Image,
     out_path: str | os.PathLike[str],
@@ -186,29 +241,9 @@ def save_lossless_aspect_image(
     """
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    arr = np.asarray(pil_img)
-    h, w = arr.shape[:2]
-    scale = min(max_dim / max(w, 1), max_dim / max(h, 1))
-    new_w = max(1, int(round(w * scale)))
-    new_h = max(1, int(round(h * scale)))
-
-    resample = getattr(Image, "Resampling", Image).BILINEAR
     if not out_p.exists():
-        if (new_w, new_h) != (w, h):
-            if arr.dtype == np.uint16 or pil_img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
-                if arr.ndim == 3:
-                    arr = arr[..., 0]
-                f_img = Image.fromarray(arr.astype(np.float32), mode="F")
-                resized = np.clip(
-                    np.round(np.asarray(f_img.resize((new_w, new_h), resample))),
-                    0,
-                    65535,
-                ).astype(np.uint16)
-                Image.fromarray(resized).save(out_p, format="PNG")
-            else:
-                pil_img.resize((new_w, new_h), resample).save(out_p, format="PNG")
-        else:
-            pil_img.save(out_p, format="PNG")
+        resized_img, new_w, new_h = resize_lossless_aspect_image(pil_img, max_dim=max_dim)
+        resized_img.save(out_p, format="PNG")
     else:
         with Image.open(out_p) as existing:
             new_w, new_h = existing.size
