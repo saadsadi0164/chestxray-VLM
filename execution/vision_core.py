@@ -2,8 +2,6 @@
 ChestXStudio-VLM: RAD-DINO Vision Core, Canonical 512->518 Preprocessing,
 Letterbox-Aware Spatial Localization, and Offline Checkpoints.
 Path: execution/vision_core.py
-
-Research and education only. Not a medical device, not a diagnosis.
 """
 
 from __future__ import annotations
@@ -36,7 +34,6 @@ RAD_DINO_CACHE_DIM = 512
 RAD_DINO_NORM_MEAN = (0.5307, 0.5307, 0.5307)
 RAD_DINO_NORM_STD = (0.2583, 0.2583, 0.2583)
 VISION_CORE_FORMAT_VERSION = "vision_core_v1"
-RESEARCH_ONLY_NOTICE = "Research and education only. Not a medical device, not a diagnosis."
 
 
 def _load_512_step(image_or_path: Image.Image | str | os.PathLike[str]) -> tuple[Image.Image, int, int]:
@@ -112,10 +109,7 @@ def get_letterbox_meta(image_or_path: Image.Image | str | os.PathLike[str]) -> d
 
 
 class RadDinoVisionCore(nn.Module):
-    """
-    Dual-head DINOv2/RAD-DINO multi-label chest X-ray classifier and spatial mapper.
-    Research and education only. Not a medical device, not a diagnosis.
-    """
+    """Dual-head DINOv2/RAD-DINO multi-label chest X-ray classifier and spatial mapper."""
 
     def __init__(
         self,
@@ -457,7 +451,6 @@ def save_vision_core(
         "temperatures": norm_temperatures,
         "thresholds_path": str(thresholds_path) if thresholds_path is not None else None,
         "format_version": VISION_CORE_FORMAT_VERSION,
-        "notice": RESEARCH_ONLY_NOTICE,
     }
     torch.save(payload, out_p)
     return out_p

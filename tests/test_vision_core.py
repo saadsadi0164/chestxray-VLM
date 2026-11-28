@@ -36,7 +36,6 @@ from execution.vision_core import (
     BACKBONE_REVISION,
     RAD_DINO_NORM_MEAN,
     RAD_DINO_NORM_STD,
-    RESEARCH_ONLY_NOTICE,
     VISION_CORE_FORMAT_VERSION,
     RadDinoVisionCore,
     get_letterbox_meta,
@@ -454,7 +453,6 @@ class TestVisionCore(unittest.TestCase):
             self.assertEqual(meta_inj["backbone_id"], "injected")
             self.assertIsNone(meta_inj["backbone_revision"])
             self.assertEqual(meta_inj["format_version"], VISION_CORE_FORMAT_VERSION)
-            self.assertEqual(meta_inj["notice"], RESEARCH_ONLY_NOTICE)
             self.assertEqual(meta_inj["temperatures"], 1.25)
             self.assertEqual(meta_inj["thresholds_path"], str(tmp / "thresholds.json"))
             self.assertTrue(all(p.dtype == torch.float32 for p in loaded_inj.parameters()))
