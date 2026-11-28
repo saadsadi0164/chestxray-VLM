@@ -171,3 +171,46 @@ def normalize_cxr_to_rgb(
     if rgb.size != (image_size, image_size):
         rgb = rgb.resize((image_size, image_size), resample)
     return rgb
+
+
+def save_lossless_aspect_image(
+    pil_img: Image.Image,
+    out_path: str | os.PathLike[str],
+    max_dim: int = 512,
+) -> tuple[str, int, int]:
+    """
+    Saves an image as a lossless PNG with proportional max-dimension <= `max_dim`,
+    preserving aspect ratio and 16-bit dynamic range without contrast normalization
+    or square padding (matches `_save_raw_aspect_512` in `build_heldout_test_set.py`).
+    Returns: (path_str, saved_w, saved_h)
+    """
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(pil_img)
+    h, w = arr.shape[:2]
+    scale = min(max_dim / max(w, 1), max_dim / max(h, 1))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    if not out_p.exists():
+        if (new_w, new_h) != (w, h):
+            if arr.dtype == np.uint16 or pil_img.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
+                if arr.ndim == 3:
+                    arr = arr[..., 0]
+                f_img = Image.fromarray(arr.astype(np.float32), mode="F")
+                resized = np.clip(
+                    np.round(np.asarray(f_img.resize((new_w, new_h), resample))),
+                    0,
+                    65535,
+                ).astype(np.uint16)
+                Image.fromarray(resized).save(out_p, format="PNG")
+            else:
+                pil_img.resize((new_w, new_h), resample).save(out_p, format="PNG")
+        else:
+            pil_img.save(out_p, format="PNG")
+    else:
+        with Image.open(out_p) as existing:
+            new_w, new_h = existing.size
+
+    return str(out_p), new_w, new_h

@@ -36,7 +36,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from execution.analyze_xray import SYSTEM_RULEBOOK, SYSTEM_RULEBOOK_V3
-from execution.preprocess import normalize_cxr_to_rgb
+from execution.preprocess import normalize_cxr_to_rgb, save_lossless_aspect_image
 
 # =====================================================================
 # 1. UNIFIED THORACIC PATHOLOGY & OBSERVATION ONTOLOGY (25 ETIOLOGIES)
@@ -626,8 +626,17 @@ CHESTX_DET_ID2LABEL: dict[int, str] = {
 # Canonical `normalize_cxr_to_rgb` imported from `execution.preprocess` above.
 
 
-def _save_resized_image(pil_img: Any, out_path: Path, image_size: int = 512) -> str:
-    """Saves a uniformly normalized 512x512 RGB JPEG (~40 KB)."""
+def _save_resized_image(
+    pil_img: Any,
+    out_path: Path,
+    image_size: int = 512,
+    vision_cache: bool = False,
+) -> str:
+    """Saves either a 512x512 normalized RGB JPEG or a lossless aspect-kept max-512px PNG."""
+    if vision_cache:
+        png_path = Path(out_path).with_suffix(".png")
+        saved_path, _, _ = save_lossless_aspect_image(pil_img, png_path, max_dim=512)
+        return saved_path
     if not out_path.exists():
         rgb = normalize_cxr_to_rgb(pil_img, image_size=image_size)
         rgb.save(out_path, format="JPEG", quality=95)
@@ -821,6 +830,7 @@ def load_chestx_det_hf(
     image_size: int = 512,
     split: str = "train",
     streaming: bool = True,
+    vision_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams natealberti/ChestX-Det with uniform normalization and mathematically verified
@@ -845,7 +855,12 @@ def load_chestx_det_hf(
         if pil_img is None:
             continue
         img_w, img_h = pil_img.size
-        img_file = _save_resized_image(pil_img, out_img_dir / f"chestx_det_{split}_{idx:06d}.jpg", image_size)
+        img_file = _save_resized_image(
+            pil_img,
+            out_img_dir / f"chestx_det_{split}_{idx:06d}.jpg",
+            image_size,
+            vision_cache=vision_cache,
+        )
 
         findings: list[dict[str, Any]] = []
         uniq_set: set[int] = set()
@@ -919,6 +934,7 @@ def load_chexpert_hf(
     img_cache_dir: str = "./.tmp/training_images",
     image_size: int = 512,
     streaming: bool = True,
+    vision_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams danjacobellis/chexpert with verified HuggingFace ClassLabel mapping:
@@ -949,6 +965,7 @@ def load_chexpert_hf(
 
         findings = []
         has_uncertain = False
+        uncertain_set: set[str] = set()
         for col in chex_cols:
             val = row.get(col)
             if val == 3 or str(val).strip() == "3":
@@ -960,12 +977,23 @@ def load_chexpert_hf(
                     })
             elif val == 1 or str(val).strip() == "1":
                 has_uncertain = True
+                canon = canonicalize_label(col)
+                if canon:
+                    uncertain_set.add(canon)
 
         no_finding = row.get("No Finding") == 3 or str(row.get("No Finding")).strip() == "3"
         if not findings and (not no_finding or has_uncertain):
             continue
 
-        img_file = _save_resized_image(pil_img, out_img_dir / f"chexpert_{idx:06d}.jpg", image_size)
+        pos_labels = {f["label"] for f in findings}
+        uncertain_labels = sorted(uncertain_set - pos_labels)
+
+        img_file = _save_resized_image(
+            pil_img,
+            out_img_dir / f"chexpert_{idx:06d}.jpg",
+            image_size,
+            vision_cache=vision_cache,
+        )
         raw_path = str(row.get("Path") or row.get("path") or "")
         pat_match = re.search(r"patient\d+", raw_path, flags=re.IGNORECASE)
         group_id = f"chexpert_{pat_match.group(0).lower()}" if pat_match else f"chexpert_{idx:06d}"
@@ -976,6 +1004,7 @@ def load_chexpert_hf(
             "group_id": group_id,
             "image_path": img_file,
             "findings": findings,
+            "uncertain_labels": uncertain_labels,
         })
         if len(records) % 500 == 0:
             print(f"  [CheXpert] {len(records)} cached...", flush=True)
@@ -989,6 +1018,7 @@ def load_padchest_gr_hf(
     image_size: int = 512,
     split: str = "train",
     streaming: bool = True,
+    vision_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams JasonZZ0601/PadChest-GR-Xray with:
@@ -1027,6 +1057,7 @@ def load_padchest_gr_hf(
                 pil_img,
                 out_img_dir / f"padchest_{split}_{len(studies):06d}_{img_fp}.jpg",
                 image_size,
+                vision_cache=vision_cache,
             )
             studies[study_key] = {
                 "source": f"PadChest-GR-{split}",
@@ -1126,6 +1157,7 @@ def load_siim_pneumo_hf(
     split: str = "train",
     streaming: bool = True,
     positives_only: bool = False,
+    vision_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams nwirandx/siim-pneumothorax-256-2400 with uniform contrast normalization & CC boxes.
@@ -1152,7 +1184,12 @@ def load_siim_pneumo_hf(
         if pil_img is None:
             continue
         img_w, img_h = pil_img.size
-        img_file = _save_resized_image(pil_img, out_img_dir / f"siim_pneumo_{split}_{idx:06d}.jpg", image_size)
+        img_file = _save_resized_image(
+            pil_img,
+            out_img_dir / f"siim_pneumo_{split}_{idx:06d}.jpg",
+            image_size,
+            vision_cache=vision_cache,
+        )
 
         findings: list[dict[str, Any]] = []
         if has_pneumo:
@@ -1740,6 +1777,11 @@ def format_vlm_chat_sample(
     }
     if findings_span is not None:
         sample_out["findings_span"] = findings_span
+    if "uncertain_labels" in record:
+        pos_set = set(sample_out["labels"])
+        sample_out["uncertain_labels"] = sorted(
+            {str(lbl) for lbl in (record.get("uncertain_labels") or []) if str(lbl) and str(lbl) not in pos_set}
+        )
     return sample_out
 
 
@@ -1862,6 +1904,12 @@ def main() -> None:
     parser.add_argument("--strict-min-class", action=argparse.BooleanOptionalAction, default=True, help="Fail loudly if any loaded priority class < min_class_count.")
     parser.add_argument("--val-ratio", type=float, default=0.10, help="Validation split fraction (leak-free).")
     parser.add_argument("--image-size", type=int, default=512, help="Cached RGB JPEG size.")
+    parser.add_argument(
+        "--vision-cache",
+        action="store_true",
+        default=False,
+        help="Opt-in lossless aspect-kept max-512px PNG cache without contrast normalization.",
+    )
     parser.add_argument("--img-cache-dir", type=str, default="./.tmp/training_images", help="Image cache folder (use /kaggle/tmp on Kaggle).")
     parser.add_argument("--out-dir", type=str, default="./.tmp/rulebook_dataset", help="Output JSONL directory.")
     parser.add_argument("--export-holdout-dir", type=str, default=None, help="Optionally export unseen ChestX-Det/PadChest-GR test holdout.")
@@ -1896,18 +1944,21 @@ def main() -> None:
                 max_samples=args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
+                vision_cache=args.vision_cache,
             ))
         if args.chexpert_hf:
             records.extend(load_chexpert_hf(
                 max_samples=args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
+                vision_cache=args.vision_cache,
             ))
         if args.padchest_gr:
             records.extend(load_padchest_gr_hf(
                 max_samples=args.max_padchest or args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
+                vision_cache=args.vision_cache,
             ))
         if args.siim_pneumo:
             records.extend(load_siim_pneumo_hf(
@@ -1916,6 +1967,7 @@ def main() -> None:
                 image_size=args.image_size,
                 split="train",
                 positives_only=True,
+                vision_cache=args.vision_cache,
             ))
         if args.vindr_csv and args.vindr_images:
             records.extend(load_vindr_csv(args.vindr_csv, args.vindr_images, max_samples=args.max_per_source))

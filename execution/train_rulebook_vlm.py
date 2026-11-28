@@ -90,6 +90,25 @@ def _source_to_aux_mask(source: str | None) -> torch.Tensor:
     return mask
 
 
+def _sample_to_aux_mask(
+    source: str | None,
+    uncertain_labels: list[str] | set[str] | tuple[str, ...] | None = None,
+    positive_labels: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> torch.Tensor:
+    """Returns float32 [len(AUX_CLASSES)] aux mask, zeroing uncertain labels not marked positive."""
+    mask = _source_to_aux_mask(source)
+    if not uncertain_labels:
+        return mask
+    pos_set = set(positive_labels or ())
+    for lbl in uncertain_labels:
+        if lbl in pos_set:
+            continue
+        idx = AUX_CLASS_TO_IDX.get(lbl)
+        if idx is not None:
+            mask[idx] = 0.0
+    return mask
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     torch.manual_seed(seed)
@@ -315,8 +334,13 @@ class RulebookCXRDataset(Dataset):
         annotated = torch.zeros(len(AUX_CLASSES), dtype=torch.float32)
         pos = torch.zeros(len(AUX_CLASSES), dtype=torch.float32)
         for s in self.samples:
-            m = _source_to_aux_mask(s.get("source"))
-            t = _labels_to_multihot(s.get("labels") or []) * m
+            pos_labels = s.get("labels") or []
+            m = _sample_to_aux_mask(
+                s.get("source"),
+                uncertain_labels=s.get("uncertain_labels"),
+                positive_labels=pos_labels,
+            )
+            t = _labels_to_multihot(pos_labels) * m
             annotated += m
             pos += t
         neg = (annotated - pos).clamp_min(1.0)
@@ -396,8 +420,13 @@ class RulebookCXRDataset(Dataset):
         batch = {k: v[0] for k, v in full_inputs.items()}
         batch["labels"] = labels
         batch["loss_weights"] = loss_weights
-        batch["aux_targets"] = _labels_to_multihot(item.get("labels") or [])
-        batch["aux_mask"] = _source_to_aux_mask(item.get("source"))
+        pos_labels = item.get("labels") or []
+        batch["aux_targets"] = _labels_to_multihot(pos_labels)
+        batch["aux_mask"] = _sample_to_aux_mask(
+            item.get("source"),
+            uncertain_labels=item.get("uncertain_labels"),
+            positive_labels=pos_labels,
+        )
         return batch
 
 
