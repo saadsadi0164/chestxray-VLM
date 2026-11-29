@@ -47,6 +47,7 @@ from execution.vision_metrics import (
     PRIORITY_GROUPS,
     SENSITIVITY_GATE,
     evaluate_val_select,
+    mann_whitney_auroc,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -56,6 +57,17 @@ Q_MAX = 0.25
 Q_GRID_SIZE = 60
 CALIB_FOLD_SALT = "calib-fold-v1:"
 THRESHOLD_CLIP_EPS = 1e-6
+
+# Amendment 01 operating rule: one study-level score. Per class, z = (logit p - mean)/sd over the normal
+# reference studies; a study is abnormal iff max_c z_c >= t; listed findings are the classes with z_c >= t.
+# Equivalent per-class thresholds sigmoid(mean_c + t * sd_c), so inference is unchanged. t is chosen on
+# patient-level 2-fold cross-fitted (out-of-fold) metrics only.
+OPERATING_RULE = "study_max_z_crossfit_v1"
+T_MIN = 0.5
+T_MAX = 6.0
+T_STEP = 0.1
+MIN_REF_NORMALS_PER_FOLD = 5
+Z_SD_FLOOR = 1e-3
 
 MAX_FALSE_ALARM_RATE = 0.18
 MAX_NORMAL_BIAS_RATE = 0.10
@@ -235,10 +247,16 @@ def validate_calibration_inputs(
 
     if go_no_go.get("dry_run") is True:
         raise CalibrationInputError("Refusing dry-run go_no_go.json")
+    selection_metric = "pooled"
     if run_config_path.is_file():
         run_cfg = _read_json_dict(run_config_path, "run_config.json")
         if run_cfg.get("dry_run") is True:
             raise CalibrationInputError("Refusing dry-run trainer directory (run_config.json dry_run=True)")
+        sig = run_cfg.get("config_signature")
+        if isinstance(sig, dict) and sig.get("selection_metric") is not None:
+            selection_metric = str(sig["selection_metric"])
+            if selection_metric not in ("pooled", "source_stratified"):
+                raise CalibrationInputError(f"Unknown selection_metric in run_config.json: {selection_metric!r}")
 
     expected_ckpt_sha = go_no_go.get("vision_core_sha256")
     if not isinstance(expected_ckpt_sha, str) or not expected_ckpt_sha.strip():
@@ -329,6 +347,7 @@ def validate_calibration_inputs(
         "go_no_go": go_no_go,
         "manifest": manifest,
         "val_select_auroc": val_select_auroc_f,
+        "selection_metric": selection_metric,
         "val_calib_records": val_calib_records,
         "val_calib_studies": val_calib_studies,
         "hashes": {
@@ -431,6 +450,40 @@ def compute_quantile_thresholds(ref_probs: np.ndarray, q: float) -> dict[str, fl
 
     raw = np.quantile(arr, 1.0 - qf, axis=0, method="higher")
     clipped = np.clip(raw, THRESHOLD_CLIP_EPS, 1.0 - THRESHOLD_CLIP_EPS)
+    return {cls: float(clipped[idx]) for idx, cls in enumerate(FINDING_CLASSES)}
+
+
+def build_t_grid() -> np.ndarray:
+    """Fixed t grid 0.5, 0.6, ..., 6.0 (56 points) in normal-reference z units."""
+    n = int(round((T_MAX - T_MIN) / T_STEP)) + 1
+    return np.round(T_MIN + T_STEP * np.arange(n, dtype=np.float64), 6)
+
+
+def fit_max_z_reference(ref_probs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-class mean and sd (ddof=1, floored) of logit(p) over the normal reference studies."""
+    arr = np.asarray(ref_probs, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != len(FINDING_CLASSES):
+        raise ValueError(f"Expected ref_probs shape [N_ref, {len(FINDING_CLASSES)}], got {tuple(arr.shape)}")
+    if arr.shape[0] < 2:
+        raise ValueError(f"Need at least 2 normal reference studies, got {arr.shape[0]}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Normal reference probabilities contain non-finite values.")
+    p = np.clip(arr, THRESHOLD_CLIP_EPS, 1.0 - THRESHOLD_CLIP_EPS)
+    logit = np.log(p) - np.log1p(-p)
+    mu = logit.mean(axis=0)
+    sd = np.maximum(logit.std(axis=0, ddof=1), Z_SD_FLOOR)
+    return mu, sd
+
+
+def compute_max_z_thresholds(ref_probs: np.ndarray, t: float) -> dict[str, float]:
+    """Per-class thresholds sigmoid(mean_c + t * sd_c), clipped strictly into (0, 1)."""
+    tf = float(t)
+    if not math.isfinite(tf):
+        raise ValueError(f"t must be finite, got {t!r}")
+    mu, sd = fit_max_z_reference(ref_probs)
+    z_logit = mu + tf * sd
+    thr = 1.0 / (1.0 + np.exp(-z_logit))
+    clipped = np.clip(thr, THRESHOLD_CLIP_EPS, 1.0 - THRESHOLD_CLIP_EPS)
     return {cls: float(clipped[idx]) for idx, cls in enumerate(FINDING_CLASSES)}
 
 
@@ -882,6 +935,120 @@ def run_cross_fitting(
     }
 
 
+def _feasibility_reasons(fa: float | None, nb: float | None, fa_ub: float | None, nb_ub: float | None) -> list[str]:
+    reasons: list[str] = []
+    if fa is None or fa > MAX_FALSE_ALARM_RATE:
+        reasons.append(f"cross_fitted_false_alarm_rate {fa} > {MAX_FALSE_ALARM_RATE:.2f}")
+    if nb is None or nb > MAX_NORMAL_BIAS_RATE:
+        reasons.append(f"cross_fitted_normal_bias_rate {nb} > {MAX_NORMAL_BIAS_RATE:.2f}")
+    if fa_ub is None or fa_ub >= MAX_FALSE_ALARM_BOOT90_UB:
+        reasons.append(f"cross_fitted_false_alarm_boot90_ub {fa_ub} >= {MAX_FALSE_ALARM_BOOT90_UB:.2f}")
+    if nb_ub is None or nb_ub >= MAX_NORMAL_BIAS_BOOT90_UB:
+        reasons.append(f"cross_fitted_normal_bias_boot90_ub {nb_ub} >= {MAX_NORMAL_BIAS_BOOT90_UB:.2f}")
+    return reasons
+
+
+def select_operating_point_crossfit(
+    studies: Sequence[dict[str, Any]],
+    probs_matrix: np.ndarray,
+    seed: int = 42,
+    t_grid: Sequence[float] | np.ndarray | None = None,
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+) -> dict[str, Any]:
+    """
+    Amendment 01 operating-point selection. Patients are split into folds A/B (`calib-fold-v1:` parity).
+    For every t: max-z thresholds fitted on A's normals score B, and fitted on B's normals score A; the
+    pooled out-of-fold (OOF) reports give false alarm, normal bias, macro sensitivity and the
+    patient-bootstrap 90% upper bounds. Feasible iff all four limits hold on the OOF metrics. Chosen t =
+    feasible t with the highest OOF macro sensitivity (ties -> larger t). Final thresholds are refitted on
+    all val_calib normals at the chosen t. In-sample metrics are reported only as optimistic diagnostics.
+    """
+    fold_idx: dict[str, list[int]] = {"A": [], "B": []}
+    for idx, study in enumerate(studies):
+        fold_idx[assign_calib_fold(study["patient_key"])].append(idx)
+    fold_rule = f'sha256("{CALIB_FOLD_SALT}" + patient_key)[0] % 2 == 0 -> A else B'
+    base = {
+        "rule": OPERATING_RULE,
+        "fold_rule": fold_rule,
+        "fold_a_patients": len({studies[i]["patient_key"] for i in fold_idx["A"]}),
+        "fold_b_patients": len({studies[i]["patient_key"] for i in fold_idx["B"]}),
+    }
+    grid_vals = [float(t) for t in (build_t_grid() if t_grid is None else t_grid)]
+
+    ref_mask = _normal_reference_mask(studies)
+    probs_matrix = np.asarray(probs_matrix, dtype=np.float64)
+    fold_refs: dict[str, np.ndarray] = {}
+    problems: list[str] = []
+    for f in ("A", "B"):
+        idxs = fold_idx[f]
+        refs = [i for i in idxs if ref_mask[i]]
+        abn = [i for i in idxs if not studies[i]["gt_is_normal"]]
+        if len(refs) < MIN_REF_NORMALS_PER_FOLD or not abn:
+            problems.append(f"Fold {f} has {len(refs)} normal reference studies (need >= {MIN_REF_NORMALS_PER_FOLD}) "
+                            f"and {len(abn)} abnormal studies (need >= 1).")
+        fold_refs[f] = probs_matrix[refs] if refs else np.zeros((0, len(FINDING_CLASSES)))
+    if problems or int(np.sum(ref_mask)) < 2:
+        return {**base, "status": "NO_FEASIBLE_OPERATING_POINT", "feasible": False, "reason": " ".join(problems),
+                "chosen_t": None, "chosen_thresholds": None, "chosen_entry": None, "grid": [],
+                "oof_scored_records": None, "oof_clinical": None, "oof_eight_group": None}
+
+    patient_keys = [s["patient_key"] for s in studies]
+    grid_entries: list[dict[str, Any]] = []
+    oof_by_t: dict[float, tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]] = {}
+    for t_val in grid_vals:
+        oof: dict[int, dict[str, Any]] = {}
+        for fit_f, eval_f in (("A", "B"), ("B", "A")):
+            thr = compute_max_z_thresholds(fold_refs[fit_f], t_val)
+            e_idx = fold_idx[eval_f]
+            scored, _, _ = score_studies_with_thresholds([studies[i] for i in e_idx], probs_matrix[e_idx], thr)
+            for i, rec in zip(e_idx, scored):
+                oof[i] = rec
+        oof_scored = [oof[i] for i in range(len(studies))]
+        clinical = compute_clinical_metrics(oof_scored)
+        eight = compute_eight_group_sensitivity(oof_scored)
+        boot = compute_patient_bootstrap_upper_bounds(
+            oof_scored, patient_keys=patient_keys, n_resamples=int(n_resamples), seed=int(seed),
+            quantile=BOOTSTRAP_UPPER_QUANTILE,
+        )
+        norm_n = int(clinical["normal_studies"])
+        abn_n = int(clinical["abnormal_studies"])
+        fa = (int(clinical["false_alarm_count"]) / norm_n) if norm_n > 0 else None
+        nb = (int(clinical["normal_bias_count"]) / abn_n) if abn_n > 0 else None
+        reasons = _feasibility_reasons(fa, nb, boot["false_alarm_upper_bound"], boot["normal_bias_upper_bound"])
+        grid_entries.append({
+            "t": t_val,
+            "cross_fitted_false_alarm_rate": fa,
+            "false_alarm_count": int(clinical["false_alarm_count"]),
+            "normal_studies": norm_n,
+            "cross_fitted_false_alarm_boot_90_ub": boot["false_alarm_upper_bound"],
+            "cross_fitted_normal_bias_rate": nb,
+            "normal_bias_count": int(clinical["normal_bias_count"]),
+            "abnormal_studies": abn_n,
+            "cross_fitted_normal_bias_boot_90_ub": boot["normal_bias_upper_bound"],
+            "cross_fitted_macro_sensitivity": float(clinical["macro_sensitivity"]),
+            "cross_fitted_eight_group_macro_sensitivity": eight["macro_sensitivity"],
+            "rulebook_compliance": float(clinical["rulebook_compliance"]),
+            "feasible": not reasons,
+            "infeasibility_reasons": reasons,
+        })
+        oof_by_t[t_val] = (oof_scored, clinical, eight)
+
+    feasible = [e for e in grid_entries if e["feasible"]]
+    if not feasible:
+        return {**base, "status": "NO_FEASIBLE_OPERATING_POINT", "feasible": False,
+                "reason": "No t on the grid meets the cross-fitted false-alarm / normal-bias limits.",
+                "chosen_t": None, "chosen_thresholds": None, "chosen_entry": None, "grid": grid_entries,
+                "oof_scored_records": None, "oof_clinical": None, "oof_eight_group": None}
+
+    best = max(feasible, key=lambda e: (e["cross_fitted_macro_sensitivity"], e["t"]))
+    t_best = float(best["t"])
+    final_thresholds = compute_max_z_thresholds(probs_matrix[ref_mask], t_best)
+    oof_scored, oof_clin, oof_eight = oof_by_t[t_best]
+    return {**base, "status": "OK", "feasible": True, "reason": None, "chosen_t": t_best,
+            "chosen_thresholds": final_thresholds, "chosen_entry": best, "grid": grid_entries,
+            "oof_scored_records": oof_scored, "oof_clinical": oof_clin, "oof_eight_group": oof_eight}
+
+
 def wilson_95_interval(k: int, n: int) -> dict[str, Any]:
     """Two-sided 95% Wilson score confidence interval for binomial proportion k / n."""
     if n <= 0:
@@ -1221,8 +1388,10 @@ def build_calibrated_go_no_go(
             "groups": cf_eight["groups"] if cf_eight is not None else None,
         },
         "operating_point": {
+            "rule": full_opt_res.get("rule", "per_class_quantile_q_v0"),
             "feasible_q_exists": feasible_full,
-            "chosen_q": full_opt_res["chosen_q"],
+            "chosen_q": full_opt_res.get("chosen_q"),
+            "chosen_t": full_opt_res.get("chosen_t"),
             "optimistic_full_val_calib_note": OPTIMISTIC_FULL_VAL_CALIB_LABEL,
         },
         "cross_fitted_metrics": cross_fitted_metrics,
@@ -1236,6 +1405,41 @@ def build_calibrated_go_no_go(
             "Validation results do not replace the test run.",
         ],
     }
+
+
+def build_source_auroc_diagnostics(
+    studies: Sequence[dict[str, Any]],
+    probs_matrix: np.ndarray,
+) -> dict[str, Any]:
+    """
+    Diagnostic only (never a gate): per source, the normal-vs-abnormal AUROC of the max class probability
+    and the per-class AUROC of each class with both positives and negatives in that source. Chance-level
+    values within a source mean its labels carry no image signal for this model.
+    """
+    probs = np.asarray(probs_matrix, dtype=np.float64)
+    out: dict[str, Any] = {"diagnostic_only": True, "sources": {}}
+    for src in sorted({canonical_source(s["source"]) for s in studies}):
+        idx = [i for i, s in enumerate(studies) if canonical_source(s["source"]) == src]
+        y_abn = [0 if studies[i]["gt_is_normal"] else 1 for i in idx]
+        max_p = [float(np.max(probs[i])) for i in idx]
+        n_abn = sum(y_abn)
+        entry: dict[str, Any] = {
+            "studies": len(idx),
+            "normal_studies": len(idx) - n_abn,
+            "normal_vs_abnormal_auroc_max_prob": (
+                mann_whitney_auroc(y_abn, max_p) if 0 < n_abn < len(idx) else None
+            ),
+            "per_class_auroc": {},
+        }
+        for c_idx, cls in enumerate(FINDING_CLASSES):
+            y = [1 if cls in studies[i]["gt_findings"] else 0 for i in idx]
+            if 0 < sum(y) < len(y):
+                entry["per_class_auroc"][cls] = {
+                    "auroc": mann_whitney_auroc(y, [float(probs[i, c_idx]) for i in idx]),
+                    "positives": int(sum(y)),
+                }
+        out["sources"][src] = entry
+    return out
 
 
 def _strip_grid_for_report(grid_entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1277,22 +1481,38 @@ def run_calibration(
     prob_jsonl_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in prob_jsonl_rows)
     atomic_write_text(out_p / "val_calib_probabilities.jsonl", prob_jsonl_text)
 
-    val_calib_eval = evaluate_val_select(val_calib_records, raw_logits)
-    q_grid = build_q_grid()
-    cross_fit_res = run_cross_fitting(
+    val_calib_eval = evaluate_val_select(
+        val_calib_records, raw_logits, selection_metric=validated["selection_metric"]
+    )
+    t_grid = build_t_grid()
+    op_res = select_operating_point_crossfit(
         val_calib_studies,
         probs_matrix,
         seed=int(seed),
-        q_grid=q_grid,
+        t_grid=t_grid,
         n_resamples=int(n_resamples),
     )
-    full_opt_res = select_operating_point(
-        val_calib_studies,
-        probs_matrix,
-        seed=int(seed),
-        q_grid=q_grid,
-        n_resamples=int(n_resamples),
-    )
+    cross_fit_res = {
+        "available": bool(op_res["feasible"]),
+        "reason": None if op_res["feasible"] else (
+            "Cross-fitted estimates unavailable: " + str(op_res.get("reason") or "no feasible operating point")
+        ),
+        "fold_rule": op_res["fold_rule"],
+        "fold_a_patients": op_res["fold_a_patients"],
+        "fold_b_patients": op_res["fold_b_patients"],
+        "oof_scored_records": op_res["oof_scored_records"],
+        "oof_clinical": op_res["oof_clinical"],
+        "oof_eight_group": op_res["oof_eight_group"],
+    }
+    full_opt_res = {
+        "status": op_res["status"],
+        "feasible": bool(op_res["feasible"]),
+        "rule": OPERATING_RULE,
+        "chosen_q": None,
+        "chosen_t": op_res["chosen_t"],
+        "chosen_thresholds": op_res["chosen_thresholds"],
+        "grid": op_res["grid"],
+    }
 
     thresholds_sha: str | None = None
     full_val_calib_metrics: dict[str, Any] | None = None
@@ -1317,7 +1537,7 @@ def run_calibration(
         abn_n = int(full_clin["abnormal_studies"])
         full_val_calib_metrics = {
             "label": OPTIMISTIC_FULL_VAL_CALIB_LABEL,
-            "q": full_opt_res["chosen_q"],
+            "t": full_opt_res["chosen_t"],
             "false_alarm_rate": (float(fa_cnt) / float(norm_n)) if norm_n > 0 else None,
             "normal_bias_rate": (float(nb_cnt) / float(abn_n)) if abn_n > 0 else None,
             "macro_sensitivity": float(full_clin["macro_sensitivity"]),
@@ -1342,15 +1562,19 @@ def run_calibration(
         seed=int(seed),
         n_resamples=int(n_resamples),
     )
+    go_no_go_calibrated["auroc_gate"]["selection_metric"] = validated["selection_metric"]
+    go_no_go_calibrated["source_auroc_diagnostics"] = build_source_auroc_diagnostics(val_calib_studies, probs_matrix)
     atomic_write_json(out_p / "go_no_go_calibrated.json", go_no_go_calibrated)
 
     calibration_report = {
         "status": full_opt_res["status"],
         "seed": int(seed),
         "device": str(resolved_device),
-        "q_grid": [float(q) for q in q_grid],
-        "full_val_calib_grid": _strip_grid_for_report(full_opt_res["grid"]),
-        "chosen_q": full_opt_res["chosen_q"],
+        "operating_rule": OPERATING_RULE,
+        "t_grid": [float(t) for t in t_grid],
+        "cross_fitted_grid": full_opt_res["grid"],
+        "chosen_q": None,
+        "chosen_t": full_opt_res["chosen_t"],
         "chosen_thresholds": full_opt_res["chosen_thresholds"],
         "full_val_calib_metrics": full_val_calib_metrics,
         "cross_fitting": {
@@ -1359,21 +1583,14 @@ def run_calibration(
             "fold_rule": cross_fit_res["fold_rule"],
             "fold_a_patients": cross_fit_res["fold_a_patients"],
             "fold_b_patients": cross_fit_res["fold_b_patients"],
-            "fold_a_fit_score_b": {
-                k: (_strip_grid_for_report(v) if k == "grid" else v)
-                for k, v in cross_fit_res["fold_a_fit_score_b"].items()
-            },
-            "fold_b_fit_score_a": {
-                k: (_strip_grid_for_report(v) if k == "grid" else v)
-                for k, v in cross_fit_res["fold_b_fit_score_a"].items()
-            },
             "pooled_oof_clinical": cross_fit_res["oof_clinical"],
             "pooled_oof_eight_group": cross_fit_res["oof_eight_group"],
         },
+        "source_auroc_diagnostics": go_no_go_calibrated["source_auroc_diagnostics"],
         "hashes": hashes,
         "limitations": [
             UNMASKED_SCORING_NOTE,
-            "No per-class threshold adjustments applied in Task 05.",
+            "Operating point chosen on cross-fitted (out-of-fold) metrics; full-val_calib metrics are optimistic.",
         ],
     }
     atomic_write_json(out_p / "calibration_report.json", calibration_report)

@@ -626,9 +626,10 @@ class TestVisionMetrics(unittest.TestCase):
         self.assertAlmostEqual(res["groups"]["Pneumothorax"]["auroc"], 1.0, places=12)
         self.assertLess(res["auroc_with_siim"]["groups"]["Pneumothorax"]["auroc"], 1.0)
         self.assertAlmostEqual(res["groups"]["Effusion"]["auroc"], 1.0, places=12)
-        # Nodule/Mass has 3 positives (rows 0, 1, 3) and 1 negative (row 2), row 4/5/6 excluded; all pos > neg -> 1.0
+        # Nodule/Mass has 3 positives (rows 0, 1, 3) and 2 negatives: row 2, and row 5 (a CheXpert Normal study,
+        # whose implied negatives (Amendment 01) supervise Nodule and Mass); rows 4/6 excluded; all pos > neg -> 1.0
         self.assertEqual(res["groups"]["Nodule/Mass"]["pos_rows"], 3)
-        self.assertEqual(res["groups"]["Nodule/Mass"]["neg_rows"], 1)
+        self.assertEqual(res["groups"]["Nodule/Mass"]["neg_rows"], 2)
         self.assertAlmostEqual(res["groups"]["Nodule/Mass"]["auroc"], 1.0, places=12)
         self.assertAlmostEqual(res["selection_score"], 1.0, places=12)
         self.assertIn("Nodule", res["member_aurocs"])

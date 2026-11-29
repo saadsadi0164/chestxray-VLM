@@ -27,6 +27,7 @@ import argparse
 import csv
 import json
 import os
+import math
 import random
 import re
 import sys
@@ -1254,13 +1255,17 @@ def load_siim_pneumo_hf(
                 })
 
         image_id = str(row.get("image_id") or f"{idx:06d}")
-        records.append({
+        rec_out = {
             "source": f"SIIM-Pneumothorax-{split}",
             "patient_id": f"siim_{image_id}",
             "group_id": f"siim_pneumo_{split}_{idx:06d}",
             "image_path": img_file,
             "findings": findings,
-        })
+        }
+        if not has_pneumo:
+            # Only "no pneumothorax" is known for these NIH images; they are never Normal studies.
+            rec_out["siim_negative"] = True
+        records.append(rec_out)
         if len(records) % 500 == 0:
             print(f"  [SIIM-Pneumothorax-{split}] {len(records)} cached...", flush=True)
     print(f"[Loader] SIIM-Pneumothorax ({split}): loaded {len(records)} studies", flush=True)
@@ -1470,8 +1475,12 @@ def balance_records_against_normal_bias(
     max_normal_ratio: float = 0.20,
     min_class_count: int = 400,
     seed: int = 42,
+    max_oversample_factor: float | None = None,
 ) -> list[dict[str, Any]]:
     """
+    `max_oversample_factor` (backup only; None = unlimited as in v3.1): a rare class is copied up to at most
+    factor x its raw study count, so a class with 40 raw studies reaches 200, not 400.
+
     Rebalances training dataset to eradicate "Normal-biased" and source-shortcut learning:
       - Oversamples underrepresented etiologies up to `min_class_count`, tagging copies
         with incrementing `aug_variant: k` so training applies distinct non-flip jitter.
@@ -1504,6 +1513,10 @@ def balance_records_against_normal_bias(
         class_recs = by_class[canon]
         if 0 < len(class_recs) < min_class_count:
             needed = min_class_count - len(class_recs)
+            if max_oversample_factor is not None:
+                needed = min(needed, int(math.floor((float(max_oversample_factor) - 1.0) * len(class_recs))))
+                if needed <= 0:
+                    continue
             picked = rng.choices(class_recs, k=needed)
             for idx, base_rec in enumerate(picked):
                 pid = _record_patient_key(base_rec, idx)
@@ -1948,6 +1961,12 @@ def main() -> None:
     parser.add_argument("--min-class-count", type=int, default=400, help="Oversample target per etiology.")
     parser.add_argument("--strict-min-class", action=argparse.BooleanOptionalAction, default=True, help="Fail loudly if any loaded priority class < min_class_count.")
     parser.add_argument("--val-ratio", type=float, default=0.10, help="Validation split fraction (leak-free).")
+    parser.add_argument("--siim-train-negatives", action="store_true",
+                        help="Backup only: also load SIIM has_pneumo=0 images and add them to TRAIN only "
+                             "(capped at the number of SIIM positives); they supervise Pneumothorax=0 only.")
+    parser.add_argument("--max-oversample-factor", type=float, default=None,
+                        help="Backup only: cap rare-class oversampling at this multiple of the raw count "
+                             "(replaces the strict min-class check).")
     parser.add_argument("--image-size", type=int, default=512, help="Cached RGB JPEG size.")
     parser.add_argument(
         "--vision-cache",
@@ -2011,7 +2030,7 @@ def main() -> None:
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
                 split="train",
-                positives_only=True,
+                positives_only=not args.siim_train_negatives,
                 vision_cache=args.vision_cache,
             ))
         if args.vindr_csv and args.vindr_images:
@@ -2028,6 +2047,10 @@ def main() -> None:
         records, n_excluded = filter_excluded_patients(records, excluded_ids)
         print(f"[Leakage Guard] Excluded {n_excluded} study record(s) matching {len(excluded_ids)} held-out patient IDs.", flush=True)
 
+    # SIIM negatives (backup only) are held out of the split, the balancing and validation entirely.
+    siim_negatives = [r for r in records if r.get("siim_negative")]
+    records = [r for r in records if not r.get("siim_negative")]
+
     # 1. Leak-free group split BEFORE oversampling
     if args.smoke_sample:
         train_recs = records
@@ -2035,14 +2058,33 @@ def main() -> None:
     else:
         train_recs, val_recs = split_records_by_group(records, val_ratio=args.val_ratio, seed=args.seed)
         assert_zero_patient_leakage(train_recs, val_recs, excluded_ids=excluded_ids)
+        raw_train_counts = Counter(f["label"] for r in train_recs for f in {x["label"]: x for x in r["findings"]}.values())
         train_recs = balance_records_against_normal_bias(
             train_recs,
             max_normal_ratio=args.max_normal_ratio,
             min_class_count=args.min_class_count,
             seed=args.seed,
+            max_oversample_factor=args.max_oversample_factor,
         )
         assert_zero_patient_leakage(train_recs, val_recs, excluded_ids=excluded_ids)
-        validate_min_class_counts(train_recs, args.min_class_count, strict=args.strict_min_class)
+        if args.max_oversample_factor is not None:
+            post_counts = Counter(f["label"] for r in train_recs for f in {x["label"]: x for x in r["findings"]}.values())
+            print(f"[Balance] Oversampling capped at {args.max_oversample_factor}x raw count "
+                  "(strict min-class check replaced by the cap). Raw -> balanced train studies per class:", flush=True)
+            for lbl in sorted(raw_train_counts):
+                print(f"  {lbl:28s} {raw_train_counts[lbl]:5d} -> {post_counts.get(lbl, 0):5d}", flush=True)
+        else:
+            validate_min_class_counts(train_recs, args.min_class_count, strict=args.strict_min_class)
+        if siim_negatives:
+            n_pos = len({_record_patient_key(r, i) for i, r in enumerate(train_recs)
+                         if "siim" in str(r.get("source", "")).lower() and r["findings"]})
+            neg_sorted = sorted(siim_negatives, key=lambda r: str(r.get("group_id")))
+            random.Random(args.seed).shuffle(neg_sorted)
+            kept_neg = neg_sorted[:n_pos]
+            train_recs = train_recs + kept_neg
+            assert_zero_patient_leakage(train_recs, val_recs, excluded_ids=excluded_ids)
+            print(f"[SIIM negatives] Added {len(kept_neg)} of {len(siim_negatives)} has_pneumo=0 images to TRAIN only "
+                  f"(cap = {n_pos} SIIM positives); they supervise Pneumothorax=0 only.", flush=True)
 
     print_dataset_summary_table(train_recs, val_recs)
 

@@ -133,8 +133,18 @@ class TestKaggleBackupScripts(unittest.TestCase):
 
             # Check every flag from run_kaggle_v3.sh (adapting path flags) + --vision-cache
             i = 0
+            # Amendment 01: the backup deliberately drops ChestX-Det (labels not aligned with images);
+            # every other v3.1 data flag must still be passed unchanged.
+            self.assertNotIn("--chestx-det", build_args)
+            for extra in ("--siim-train-negatives", "--max-oversample-factor", "--val-ratio"):
+                self.assertIn(extra, build_args)
+            self.assertEqual(build_args[build_args.index("--max-oversample-factor") + 1], "5")
+            self.assertEqual(build_args[build_args.index("--val-ratio") + 1], "0.20")
             while i < len(v3_flags):
                 flag = v3_flags[i]
+                if flag == "--chestx-det":
+                    i += 1
+                    continue
                 self.assertIn(flag, build_args, msg=f"Missing v3.1 flag {flag}")
                 if flag == "--exclude-patients-json":
                     pos = build_args.index(flag)
@@ -371,6 +381,11 @@ class TestKaggleBackupScripts(unittest.TestCase):
                     v31_p = Path(env["V31_JSON"])
                     v31_p.parent.mkdir(parents=True)
                     v31_p.write_text("{}", encoding="utf-8")
+                elif stage == "calibrate":
+                    # The fake PYTHON_BIN writes nothing; leave the file a real calibrator always writes.
+                    cdir = Path(env["CALIB_DIR"])
+                    cdir.mkdir(parents=True)
+                    (cdir / "go_no_go_calibrated.json").write_text('{"overall":"FAIL"}', encoding="utf-8")
                 elif stage == "restore":
                     pdir = sroot / "prev"
                     (pdir / "vision_images").mkdir(parents=True)
@@ -395,6 +410,11 @@ class TestKaggleBackupScripts(unittest.TestCase):
 
             for stage in ("preflight", "smoke", "train", "calibrate", "restore"):
                 call_log.unlink(missing_ok=True)
+                if stage == "calibrate":
+                    Path(env["CALIB_DIR"]).mkdir(parents=True, exist_ok=True)
+                    (Path(env["CALIB_DIR"]) / "go_no_go_calibrated.json").write_text('{"overall":"FAIL"}', encoding="utf-8")
+                if stage == "restore":
+                    shutil.rmtree(env["CALIB_DIR"], ignore_errors=True)
                 res = self._run_stage(stage, env)
                 self.assertEqual(res.returncode, 0, msg=f"stage={stage}: {res.stderr}\n{res.stdout}")
                 for argv in self._read_recorded_calls(call_log):
@@ -420,7 +440,8 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertIn(str(nested_locked), res_chk.stdout)
             self.assertIn(str(nested_v31), res_chk.stdout)
             calls = self._read_recorded_calls(call_log)
-            self.assertIn(str(nested_locked / "test_manifest.jsonl"), calls[0])
+            verify_call = next(c for c in calls if c and c[0] == "execution/verify_locked_testset.py")
+            self.assertIn(str(nested_locked / "test_manifest.jsonl"), verify_call)
 
             # Test stage also resolves nested LOCKED_DIR and nested V31_JSON
             call_log.unlink()
@@ -636,6 +657,60 @@ exit 0
                         self.assertNotEqual(res.returncode, 0)
                         self.assertIn("duplicates remain", res.stdout + res.stderr)
                         self.assertFalse(preflight_called)
+
+
+
+    def test_11_smoke_and_train_pass_amendment01_schedule(self) -> None:
+        expected = ["--stage-a-epochs", "4", "--stage-b-epochs", "4", "--stage-b-backbone-lr", "1e-5",
+                    "--asl-gamma-neg", "2", "--selection-metric", "source_stratified"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            for stage in ("smoke", "train"):
+                if call_log.exists():
+                    call_log.unlink()
+                res = self._run_stage(stage, env)
+                calls = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/train_vision_core.py"]
+                self.assertEqual(len(calls), 1, msg=res.stdout + res.stderr)
+                args = calls[0]
+                for k in range(0, len(expected), 2):
+                    pos = args.index(expected[k])
+                    self.assertEqual(args[pos + 1], expected[k + 1])
+
+    def test_12_calibrate_prints_summary_on_failure_and_keeps_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_py = shlex.quote(os.sys.executable)
+            stub = f"""#!/usr/bin/env bash
+if [[ "$1" == "execution/calibrate_vision_core.py" ]]; then
+  out=""; prev=""
+  for a in "$@"; do [[ "$prev" == "--out-dir" ]] && out="$a"; prev="$a"; done
+  mkdir -p "$out"
+  printf '{{"overall": "FAIL", "status": "NO_FEASIBLE_OPERATING_POINT", "operating_point": {{"rule": "study_max_z_crossfit_v1", "feasible_q_exists": false, "chosen_t": null}}}}' > "$out/go_no_go_calibrated.json"
+  exit 1
+fi
+exec {real_py} "$@"
+"""
+            fake_py = _write_executable(root / "bin" / "calib_py.sh", stub)
+            env = self._base_env(root, fake_py)
+            res = self._run_stage("calibrate", env)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("Calibration overall : FAIL", res.stdout)
+            self.assertIn("study_max_z_crossfit_v1", res.stdout)
+
+
+
+    def test_13_calibrate_without_output_file_fails_even_if_exit_code_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_py = _make_recording_python(root / "bin", root / "calls.jsonl")
+            env = self._base_env(root, fake_py)
+            res = self._run_stage("calibrate", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("produced no go_no_go_calibrated.json", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

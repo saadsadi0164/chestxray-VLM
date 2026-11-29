@@ -619,6 +619,47 @@ def compute_system_diagnostics(rescored_payload: dict[str, Any], is_backup: bool
     }
 
 
+SECONDARY_EXCLUDED_SOURCE = "ChestX-Det"
+
+
+def compute_secondary_non_chestxdet(
+    v31_payload: dict[str, Any],
+    backup_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Amendment 01, pre-registered before any backup test: NON-DECIDING secondary analysis of both systems on
+    the locked-test studies that are not from ChestX-Det (whose Hugging Face label masks were shown not to
+    belong to their images). Same scoring, same gates. A FAIL on the 300-study primary analysis stays FAIL
+    whatever this shows; a pass here can only motivate a new study on fresh test data.
+    """
+    out: dict[str, Any] = {
+        "deciding": False,
+        "excluded_source": SECONDARY_EXCLUDED_SOURCE,
+        "interpretation": (
+            "Non-deciding. The 300-study primary analysis alone decides. A pass here with a fail on the "
+            "primary analysis is still FAIL and only justifies a new pre-registered study on fresh test data."
+        ),
+    }
+    for name, payload in (("v31", v31_payload), ("backup", backup_payload)):
+        subset = [r for r in payload["records"] if canonical_source(r.get("source")) != SECONDARY_EXCLUDED_SOURCE]
+        summary = benchmark_baseline.compute_summary(subset)
+        out[name] = {
+            "studies": len(subset),
+            "normal_studies": int(summary["normal_studies"]),
+            "abnormal_studies": int(summary["abnormal_studies"]),
+            "gates": evaluate_decision_gates(summary, is_backup=(name == "backup")),
+        }
+    return out
+
+
+def _safe_secondary(v31_payload: dict[str, Any], backup_payload: dict[str, Any]) -> dict[str, Any]:
+    """The non-deciding secondary analysis must never be able to abort the one-time test run."""
+    try:
+        return compute_secondary_non_chestxdet(v31_payload, backup_payload)
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        return {"deciding": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def evaluate_decision(
     v31_payload: dict[str, Any],
     backup_payload: dict[str, Any],
@@ -661,6 +702,7 @@ def evaluate_decision(
         "v31": v31_diag,
         "backup": bak_diag,
         "paired_comparison": paired_comparison,
+        "secondary_non_chestxdet": _safe_secondary(v31_payload, backup_payload),
         "hashes": dict(hashes or {}),
     }
 
@@ -733,6 +775,21 @@ def format_backup_vs_v31_markdown(
         f"- **Paired Bootstrap Macro-Sens Diff (backup - v3.1, 1000 resamples, seed=42)**: {_fmt_signed(pb['point_difference'])} (95% CI [{_fmt_signed(pb['ci_low'])}, {_fmt_signed(pb['ci_high'])}])",
         "",
     ]
+    sec = decision_payload.get("secondary_non_chestxdet")
+    if sec and "error" not in sec:
+        sv, sb = sec["v31"]["gates"], sec["backup"]["gates"]
+        lines += [
+            f"## Secondary analysis, NOT deciding: {sec['backup']['studies']} non-ChestX-Det studies (Amendment 01)",
+            "",
+            sec["interpretation"],
+            "",
+            "| Gate | Target | `v31_rescored` | `backup_test` |",
+            "|---|---|---:|---:|",
+            f"| Normal-Bias Rate | `< 15.0%` | {sv['normal_bias']['value']:.2%} | {sb['normal_bias']['value']:.2%} |",
+            f"| Macro Sensitivity | `>= 60.0%` | {sv['macro_sensitivity']['value']:.2%} | {sb['macro_sensitivity']['value']:.2%} |",
+            f"| False-Alarm Rate | `< 25.0%` | {sv['false_alarm']['value']:.2%} | {sb['false_alarm']['value']:.2%} |",
+            "",
+        ]
 
     return base_md + "\n" + "\n".join(lines)
 

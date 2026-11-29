@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 import numpy as np
 import torch
 import transformers
@@ -47,7 +49,9 @@ from execution.vision_metrics import (
 
 LOGGER = logging.getLogger(__name__)
 
-# Training hyperparameters and gates are fixed constants (never CLI flags).
+# Training hyperparameters and gates are fixed constants. Only the schedule, the backbone LR, ASL
+# gamma_neg and the selection metric can be overridden, via configure_schedule() from the CLI
+# (Amendment 01); the defaults reproduce the original run exactly.
 STAGE_A_EPOCHS = 2
 STAGE_B_EPOCHS = 8
 TOTAL_EPOCHS = STAGE_A_EPOCHS + STAGE_B_EPOCHS  # 10
@@ -58,6 +62,53 @@ WEIGHT_DECAY = 1e-2
 STAGE_B_WARMUP_FRACTION = 0.10
 STAGE_B_UNFREEZE_BLOCKS = 6
 GRAD_CLIP_NORM = 1.0
+ASL_GAMMA_NEG = 4.0
+SELECTION_METRIC = "pooled"
+SELECTION_METRICS = ("pooled", "source_stratified")
+
+_SCHEDULE_DEFAULTS = {
+    "STAGE_A_EPOCHS": STAGE_A_EPOCHS,
+    "STAGE_B_EPOCHS": STAGE_B_EPOCHS,
+    "STAGE_B_BACKBONE_LR": STAGE_B_BACKBONE_LR,
+    "ASL_GAMMA_NEG": ASL_GAMMA_NEG,
+    "SELECTION_METRIC": SELECTION_METRIC,
+}
+
+
+def configure_schedule(
+    stage_a_epochs: int | None = None,
+    stage_b_epochs: int | None = None,
+    stage_b_backbone_lr: float | None = None,
+    asl_gamma_neg: float | None = None,
+    selection_metric: str | None = None,
+) -> dict[str, Any]:
+    """
+    Sets the overridable training constants for this process (None keeps the default) and
+    returns the effective values. Always starts from the original defaults, so calls never stack.
+    """
+    global STAGE_A_EPOCHS, STAGE_B_EPOCHS, TOTAL_EPOCHS, STAGE_B_BACKBONE_LR, ASL_GAMMA_NEG, SELECTION_METRIC
+    a = int(_SCHEDULE_DEFAULTS["STAGE_A_EPOCHS"] if stage_a_epochs is None else stage_a_epochs)
+    b = int(_SCHEDULE_DEFAULTS["STAGE_B_EPOCHS"] if stage_b_epochs is None else stage_b_epochs)
+    lr = float(_SCHEDULE_DEFAULTS["STAGE_B_BACKBONE_LR"] if stage_b_backbone_lr is None else stage_b_backbone_lr)
+    g = float(_SCHEDULE_DEFAULTS["ASL_GAMMA_NEG"] if asl_gamma_neg is None else asl_gamma_neg)
+    sm = str(_SCHEDULE_DEFAULTS["SELECTION_METRIC"] if selection_metric is None else selection_metric)
+    if a < 1 or b < 1:
+        raise ValueError(f"stage_a_epochs and stage_b_epochs must be >= 1, got {a}, {b}")
+    if not (math.isfinite(lr) and 0.0 < lr < 1e-2):
+        raise ValueError(f"stage_b_backbone_lr must be in (0, 1e-2), got {lr}")
+    if not (math.isfinite(g) and 0.0 <= g <= 8.0):
+        raise ValueError(f"asl_gamma_neg must be in [0, 8], got {g}")
+    if sm not in SELECTION_METRICS:
+        raise ValueError(f"selection_metric must be one of {SELECTION_METRICS}, got {sm!r}")
+    STAGE_A_EPOCHS, STAGE_B_EPOCHS, TOTAL_EPOCHS = a, b, a + b
+    STAGE_B_BACKBONE_LR, ASL_GAMMA_NEG, SELECTION_METRIC = lr, g, sm
+    return {
+        "stage_a_epochs": a,
+        "stage_b_epochs": b,
+        "stage_b_backbone_lr": lr,
+        "asl_gamma_neg": g,
+        "selection_metric": sm,
+    }
 MAX_NON_FINITE_LOSS_EVENTS = 2
 MAX_NON_FINITE_GRAD_EVENTS = 3
 MAX_CONSECUTIVE_OVERFLOW_SKIPS = 20
@@ -616,7 +667,10 @@ def _run_dry_run(
     )
     t_val0 = time.perf_counter()
     val_logits = _collect_val_logits(model, val_slice_loader, device)
-    val_eval = evaluate_val_select(val_slice, val_logits, group_counts=group_counts, allow_incomplete_slice=True)
+    val_eval = evaluate_val_select(
+        val_slice, val_logits, group_counts=group_counts, allow_incomplete_slice=True,
+        selection_metric=SELECTION_METRIC,
+    )
     val_slice_sec = time.perf_counter() - t_val0
 
     t_save0 = time.perf_counter()
@@ -700,6 +754,8 @@ def _make_config_signature(
         "weight_decay": WEIGHT_DECAY,
         "stage_b_unfreeze_blocks": STAGE_B_UNFREEZE_BLOCKS,
         "grad_clip": GRAD_CLIP_NORM,
+        "asl_gamma_neg": ASL_GAMMA_NEG,
+        "selection_metric": SELECTION_METRIC,
         "backbone_id": str(backbone_id),
         "backbone_revision": str(backbone_revision) if backbone_revision is not None else None,
         "dropout_p": float(dropout_p),
@@ -797,7 +853,7 @@ def run_training(
         backbone_revision=backbone_revision,
         dropout_p=float(dropout_p),
     ).to(resolved_device)
-    criterion = SourceMaskedAsymmetricLoss()
+    criterion = SourceMaskedAsymmetricLoss(gamma_neg=ASL_GAMMA_NEG)
 
     effective_scaler = scaler
     if effective_scaler is None and resolved_device.type == "cuda":
@@ -1036,7 +1092,9 @@ def run_training(
 
         # Validation on val_select only; restores exact Stage A backbone.eval() rule afterwards.
         val_logits = _collect_val_logits(model, val_loader, resolved_device)
-        val_eval = evaluate_val_select(val_select_records, val_logits, group_counts=group_counts)
+        val_eval = evaluate_val_select(
+            val_select_records, val_logits, group_counts=group_counts, selection_metric=SELECTION_METRIC
+        )
 
         # Ensure Stage A keeps backbone.eval() immediately after validation.
         if stage == "A":
@@ -1152,6 +1210,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps (default: 2)")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (default: 2)")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Compute device")
+    parser.add_argument("--stage-a-epochs", type=int, default=None, help="Stage A epochs (default 2)")
+    parser.add_argument("--stage-b-epochs", type=int, default=None, help="Stage B epochs (default 8)")
+    parser.add_argument("--stage-b-backbone-lr", type=float, default=None, help="Stage B backbone LR (default 2e-5)")
+    parser.add_argument("--asl-gamma-neg", type=float, default=None, help="ASL gamma_neg (default 4)")
+    parser.add_argument("--selection-metric", default=None, choices=list(SELECTION_METRICS),
+                        help="Epoch-selection AUROC: pooled (default) or source_stratified")
     return parser.parse_args(argv)
 
 
@@ -1162,6 +1226,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = _parse_args(argv)
     try:
+        effective = configure_schedule(
+            stage_a_epochs=args.stage_a_epochs,
+            stage_b_epochs=args.stage_b_epochs,
+            stage_b_backbone_lr=args.stage_b_backbone_lr,
+            asl_gamma_neg=args.asl_gamma_neg,
+            selection_metric=args.selection_metric,
+        )
+        LOGGER.info("Effective schedule: %s", effective)
         res = run_training(
             train_jsonl=args.train_jsonl,
             val_jsonl=args.val_jsonl,

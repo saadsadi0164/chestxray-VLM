@@ -18,6 +18,20 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 TRAIN_TIME_LIMIT="${TRAIN_TIME_LIMIT:-11h}"
 STAGE="${STAGE:-}"
 
+# Make `from execution...` imports work for every script, whatever the caller's environment.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+# Backup training schedule (Amendment 01): Stage A 4 epochs, Stage B 4 epochs at backbone LR 1e-5,
+# ASL gamma_neg 2, epoch selection on source-stratified AUROC. Used by both smoke and train.
+BACKUP_TRAIN_ARGS=(
+  --stage-a-epochs 4
+  --stage-b-epochs 4
+  --stage-b-backbone-lr 1e-5
+  --asl-gamma-neg 2
+  --selection-metric source_stratified
+)
+
 VALID_STAGES="check data preflight smoke train calibrate test restore"
 RESOLVED_LOCKED_DIR=""
 RESOLVED_V31_JSON=""
@@ -206,6 +220,11 @@ stage_check() {
   echo "Disk space (${WORK}):"
   df -h "${WORK}"
 
+  if ! "${PYTHON_BIN}" -c 'import torch, datasets, torchxrayvision, pydicom, peft, execution.vision_core; print("Python packages: OK (torch " + torch.__version__ + ", cuda " + str(torch.cuda.is_available()) + ")")'; then
+    echo "ERROR: missing Python packages. Run first: pip install -q torchxrayvision pydicom peft" >&2
+    return 1
+  fi
+
   resolve_locked_dir
   if [[ -e "${V31_JSON}" || -d "${V31_DIR:-$(dirname "${V31_JSON}")}" ]]; then
     resolve_v31_json
@@ -277,8 +296,8 @@ stage_data() {
 
   resolve_locked_dir
 
+  # Amendment 01: ChestX-Det is NOT used (its HF label masks are not aligned with its images).
   "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
-    --chestx-det \
     --padchest-gr \
     --chexpert-hf \
     --siim-pneumo \
@@ -293,6 +312,9 @@ stage_data() {
     --strict-min-class \
     --image-size 512 \
     --vision-cache \
+    --siim-train-negatives \
+    --max-oversample-factor 5 \
+    --val-ratio 0.20 \
     --img-cache-dir "${IMG_DIR}" \
     --out-dir "${DATA_DIR}"
 
@@ -366,6 +388,7 @@ stage_smoke() {
     --val-jsonl "${DATA_DIR}/val.jsonl" \
     --exclude-patients-json "${DATA_DIR}/heldout_patient_ids.json" \
     --output-dir "${SMOKE_DIR}" \
+    "${BACKUP_TRAIN_ARGS[@]}" \
     --dry-run-steps 20
 
   "${PYTHON_BIN}" -c '
@@ -377,7 +400,7 @@ if not os.path.isfile(p):
 with open(p, "r", encoding="utf-8") as fh:
     cfg = json.load(fh)
 sec = float(cfg.get("dry_run_profile", {}).get("total_projected_seconds", 0.0))
-print(f"Projected full 10-epoch run time: {sec / 3600.0:.2f} hours ({sec / 60.0:.1f} minutes, {sec:.1f}s)")
+print(f"Projected full training run time: {sec / 3600.0:.2f} hours ({sec / 60.0:.1f} minutes, {sec:.1f}s)")
 ' "${SMOKE_DIR}/run_config.json"
 }
 
@@ -389,6 +412,7 @@ stage_train() {
     --val-jsonl "${DATA_DIR}/val.jsonl"
     --exclude-patients-json "${DATA_DIR}/heldout_patient_ids.json"
     --output-dir "${TRAIN_DIR}"
+    "${BACKUP_TRAIN_ARGS[@]}"
   )
 
   if [[ -f "${TRAIN_DIR}/last_state.pt" ]]; then
@@ -426,9 +450,20 @@ stage_train() {
 
 stage_calibrate() {
   echo "=== [STAGE=calibrate] Offline val_calib Calibration & Validation Gates ==="
+  local calib_rc=0
   "${PYTHON_BIN}" execution/calibrate_vision_core.py \
     --train-output-dir "${TRAIN_DIR}" \
-    --out-dir "${CALIB_DIR}"
+    --out-dir "${CALIB_DIR}" || calib_rc=$?
+
+  if [[ ! -f "${CALIB_DIR}/go_no_go_calibrated.json" ]]; then
+    echo "ERROR: calibration produced no go_no_go_calibrated.json (exit code ${calib_rc})" >&2
+    if [[ "${calib_rc}" -eq 0 ]]; then calib_rc=1; fi
+    return "${calib_rc}"
+  fi
+  if [[ "${calib_rc}" -ne 0 ]]; then
+    echo "NOTE: calibration exited with code ${calib_rc}. If it refused to start (for example a non-empty"
+    echo "      ${CALIB_DIR}), the summary below may be from an EARLIER run; check the log above."
+  fi
 
   "${PYTHON_BIN}" -c '
 import json, os, sys
@@ -449,7 +484,10 @@ if sg.get("reason"):
 else:
     print("Sensitivity gate    : %s (value=%s)" % (sg.get("status"), sg.get("value")))
 print("Operating point     : feasible_q_exists=%s (chosen_q=%s)" % (op.get("feasible_q_exists"), op.get("chosen_q")))
+if op.get("rule"):
+    print("Operating rule      : %s (chosen_t=%s)" % (op.get("rule"), op.get("chosen_t")))
 ' "${CALIB_DIR}/go_no_go_calibrated.json"
+  return "${calib_rc}"
 }
 
 stage_test() {

@@ -34,12 +34,16 @@ from execution.calibrate_vision_core import (
     assign_calib_fold,
     build_calibrated_go_no_go,
     build_q_grid,
+    build_source_auroc_diagnostics,
+    build_t_grid,
+    compute_max_z_thresholds,
     compute_patient_bootstrap_upper_bounds,
     compute_quantile_thresholds,
     main as calibrate_main,
     run_calibration,
     run_cross_fitting,
     select_operating_point,
+    select_operating_point_crossfit,
     validate_calibration_inputs,
 )
 from execution.ensemble_cad import localize_from_cam_grid
@@ -608,8 +612,9 @@ class TestCalibrateVisionCore(unittest.TestCase):
 
             cal_rep = json.loads((out_inf / "calibration_report.json").read_text(encoding="utf-8"))
             self.assertEqual(cal_rep["status"], "NO_FEASIBLE_OPERATING_POINT")
-            self.assertEqual(len(cal_rep["full_val_calib_grid"]), Q_GRID_SIZE)
-            self.assertIsNone(cal_rep["chosen_q"])
+            self.assertEqual(len(cal_rep["cross_fitted_grid"]), len(build_t_grid()))
+            self.assertIsNone(cal_rep["chosen_t"])
+            self.assertEqual(cal_rep["operating_rule"], "study_max_z_crossfit_v1")
             gng_cal = json.loads((out_inf / "go_no_go_calibrated.json").read_text(encoding="utf-8"))
             self.assertEqual(gng_cal["overall"], "FAIL")
 
@@ -947,8 +952,10 @@ class TestCalibrateVisionCore(unittest.TestCase):
                 self.assertEqual(set(row.keys()), {"study_id", "report"})
 
             cal_rep = json.loads((out_dir / "calibration_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(cal_rep["q_grid"]), Q_GRID_SIZE)
-            self.assertEqual(len(cal_rep["full_val_calib_grid"]), Q_GRID_SIZE)
+            self.assertEqual(len(cal_rep["t_grid"]), len(build_t_grid()))
+            self.assertEqual(len(cal_rep["cross_fitted_grid"]), len(build_t_grid()))
+            self.assertIsNotNone(cal_rep["chosen_t"])
+            self.assertIn("source_auroc_diagnostics", cal_rep)
             self.assertIn("optimistic: fitted and scored on the same data", cal_rep["full_val_calib_metrics"]["label"])
             self.assertIn("calibrate_vision_core_py_sha256", cal_rep["hashes"])
             self.assertEqual(cal_rep["hashes"]["thresholds_json_sha256"], sha256_file(out_dir / "thresholds.json"))
@@ -994,6 +1001,136 @@ class TestCalibrateVisionCore(unittest.TestCase):
                 }
                 self.assertEqual(det_parsed, expected_present)
 
+
+def _synthetic_studies(n_norm: int, n_abn: int, separation: float, seed: int = 0):
+    """Normals ~ low probs on all classes; abnormals have one class raised by `separation` (logit units)."""
+    rng = np.random.default_rng(seed)
+    studies, rows = [], []
+    k = len(FINDING_CLASSES)
+    for i in range(n_norm + n_abn):
+        logit = rng.normal(-2.0, 0.5, size=k)
+        findings = []
+        if i >= n_norm:
+            c = int(rng.integers(0, 8))
+            logit[c] += separation
+            findings = [FINDING_CLASSES[c]]
+        rows.append(1.0 / (1.0 + np.exp(-logit)))
+        studies.append({
+            "study_id": f"s{i:04d}", "patient_key": f"p{i:04d}", "patient_id": f"p{i:04d}",
+            "source": "PadChest-GR", "image_path": "x.png",
+            "gt_findings": findings, "gt_is_normal": not findings,
+        })
+    return studies, np.asarray(rows)
+
+
+class TestAmendment01OperatingRule(unittest.TestCase):
+    def test_t_grid_fixed(self):
+        g = build_t_grid()
+        self.assertEqual(len(g), 56)
+        self.assertAlmostEqual(float(g[0]), 0.5)
+        self.assertAlmostEqual(float(g[-1]), 6.0)
+
+    def test_max_z_thresholds_equal_study_max_z_rule(self):
+        studies, probs = _synthetic_studies(40, 40, 3.0)
+        ref = probs[:40]
+        p = np.clip(ref, 1e-6, 1 - 1e-6)
+        lg = np.log(p) - np.log1p(-p)
+        mu, sd = lg.mean(0), lg.std(0, ddof=1)
+        for t in (1.0, 2.0, 3.5):
+            thr = compute_max_z_thresholds(ref, t)
+            arr = np.array([thr[c] for c in FINDING_CLASSES])
+            q = np.clip(probs, 1e-6, 1 - 1e-6)
+            z = ((np.log(q) - np.log1p(-q)) - mu) / sd
+            by_thr = (probs >= arr).any(axis=1)
+            by_z = (z.max(axis=1) >= t - 1e-9)
+            self.assertTrue(np.array_equal(by_thr, by_z), f"t={t}")
+
+    def test_feasible_when_separable_and_chosen_on_out_of_fold_metrics(self):
+        studies, probs = _synthetic_studies(120, 200, 6.0, seed=1)
+        res = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=200)
+        self.assertTrue(res["feasible"], res.get("reason"))
+        best = res["chosen_entry"]
+        self.assertLessEqual(best["cross_fitted_false_alarm_rate"], 0.18)
+        self.assertLessEqual(best["cross_fitted_normal_bias_rate"], 0.10)
+        # Final thresholds are refitted on all normals at the chosen t.
+        refit = compute_max_z_thresholds(probs[:120], res["chosen_t"])
+        self.assertEqual(res["chosen_thresholds"], refit)
+        # The OOF records returned are those of the chosen t.
+        self.assertEqual(len(res["oof_scored_records"]), len(studies))
+
+    def test_infeasible_when_not_separable(self):
+        studies, probs = _synthetic_studies(60, 120, 0.0, seed=2)
+        res = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=200)
+        self.assertFalse(res["feasible"])
+        self.assertEqual(res["status"], "NO_FEASIBLE_OPERATING_POINT")
+        self.assertIsNone(res["chosen_thresholds"])
+        self.assertEqual(len(res["grid"]), 56)
+
+    def test_order_independent(self):
+        studies, probs = _synthetic_studies(80, 120, 4.0, seed=3)
+        perm = np.random.default_rng(9).permutation(len(studies))
+        r1 = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=200)
+        r2 = select_operating_point_crossfit([studies[i] for i in perm], probs[perm], seed=42, n_resamples=200)
+        self.assertEqual(r1["chosen_t"], r2["chosen_t"])
+        self.assertEqual(
+            [e["cross_fitted_false_alarm_rate"] for e in r1["grid"]],
+            [e["cross_fitted_false_alarm_rate"] for e in r2["grid"]],
+        )
+
+    def test_too_few_normals_per_fold_fails_closed(self):
+        studies, probs = _synthetic_studies(4, 50, 6.0, seed=4)
+        res = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=50)
+        self.assertFalse(res["feasible"])
+        self.assertIn("normal reference studies", res["reason"])
+
+    def test_source_diagnostics_detect_chance_labels(self):
+        studies, probs = _synthetic_studies(60, 60, 5.0, seed=5)
+        for st in studies[60:]:
+            st["source"] = "CheXpert"
+        rng = np.random.default_rng(0)
+        shuffled = [dict(s) for s in studies]
+        for st in shuffled:
+            st["source"] = "ChestX-Det"
+        perm = rng.permutation(len(shuffled))
+        noise_labels = [shuffled[i]["gt_findings"] for i in perm]
+        for st, gl in zip(shuffled, noise_labels):
+            st["gt_findings"], st["gt_is_normal"] = gl, not gl
+        d = build_source_auroc_diagnostics(shuffled, probs)
+        a = d["sources"]["ChestX-Det"]["normal_vs_abnormal_auroc_max_prob"]
+        self.assertTrue(0.35 < a < 0.65, a)
+        d_ok = build_source_auroc_diagnostics([dict(s, source="PadChest-GR") for s in studies], probs)
+        self.assertGreater(d_ok["sources"]["PadChest-GR"]["normal_vs_abnormal_auroc_max_prob"], 0.95)
+
+
+    def test_judged_out_of_fold_not_in_sample(self):
+        """Fold A normals score low, fold B normals score high; abnormals score very high in both folds.
+        Fitted in-sample each fold looks perfect; out-of-fold, A's thresholds flag all of B's normals."""
+        k = len(FINDING_CLASSES)
+        rng = np.random.default_rng(11)
+        studies, rows = [], []
+        i = 0
+        counts = {("A", True): 0, ("B", True): 0, ("A", False): 0, ("B", False): 0}
+        while min(counts.values()) < 30:
+            key = f"pk{i:05d}"
+            i += 1
+            fold = assign_calib_fold(key)
+            normal = counts[(fold, True)] < 30
+            if not normal and counts[(fold, False)] >= 30:
+                continue
+            counts[(fold, normal)] += 1
+            base = -3.0 if fold == "A" else 0.0
+            logit = rng.normal(base, 0.2, size=k)
+            findings = []
+            if not normal:
+                logit[0] = 6.0
+                findings = [FINDING_CLASSES[0]]
+            rows.append(1.0 / (1.0 + np.exp(-logit)))
+            studies.append({"study_id": key, "patient_key": key, "patient_id": key, "source": "PadChest-GR",
+                            "image_path": "x.png", "gt_findings": findings, "gt_is_normal": not findings})
+        res = select_operating_point_crossfit(studies, np.asarray(rows), seed=42, n_resamples=200)
+        self.assertFalse(res["feasible"])
+        fa = [e["cross_fitted_false_alarm_rate"] for e in res["grid"]]
+        self.assertGreaterEqual(min(fa), 0.4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

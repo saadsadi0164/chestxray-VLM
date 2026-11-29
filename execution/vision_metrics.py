@@ -299,8 +299,13 @@ def evaluate_val_select(
     raw_logits: torch.Tensor,
     group_counts: dict[str, Any] | None = None,
     allow_incomplete_slice: bool = False,
+    selection_metric: str = "pooled",
 ) -> dict[str, Any]:
     """
+    `selection_metric`: "pooled" (default; mean of pooled group AUROCs) or "source_stratified" (mean of
+    group AUROCs that pair positives and negatives only within the same source, so a model cannot score
+    by telling sources apart). The pooled per-group AUROCs are always computed and reported.
+
     Computes Section 7 selection metrics (raw fused sigmoid, excluding SIIM) and
     diagnostic metrics (`auroc_with_siim`, `per_source`, `source_stratified_auroc`,
     `member_aurocs` for Nodule and Mass). Aborts with ValueError if logits are non-finite.
@@ -360,7 +365,14 @@ def evaluate_val_select(
         if strat_val is not None:
             strat_defined.append(strat_val)
 
-    selection_score = float(sum(sel_aurocs) / len(sel_aurocs)) if sel_aurocs else None
+    pooled_score = float(sum(sel_aurocs) / len(sel_aurocs)) if sel_aurocs else None
+    stratified_score = float(sum(strat_defined) / len(strat_defined)) if strat_defined else None
+    if selection_metric == "pooled":
+        selection_score = pooled_score
+    elif selection_metric == "source_stratified":
+        selection_score = stratified_score
+    else:
+        raise ValueError(f"Unknown selection_metric {selection_metric!r}")
 
     # Diagnostic only: AUROC with SIIM included (never used for selection).
     siim_inc_groups: dict[str, Any] = {}
@@ -429,6 +441,9 @@ def evaluate_val_select(
 
     return {
         "selection_score": selection_score,
+        "selection_metric": selection_metric,
+        "pooled_mean_auroc": pooled_score,
+        "selection_groups_used": len(strat_defined) if selection_metric == "source_stratified" else len(sel_aurocs),
         "low_count": bool(low_count_groups),
         "low_count_flag": "LOW_COUNT" if low_count_groups else "OK",
         "low_count_groups": low_count_groups,

@@ -8,6 +8,57 @@ This guide walks through training, validating, and (only if validation passes) t
 
 ---
 
+## Recommended Path (Amendment 01): One Background Run, Two Cells
+
+Use this instead of the live-session steps below. It runs on Kaggle's machine, so you can close the tab.
+Inputs: `chestxray-locked-testset` and `chestxray-v31-outputs` datasets, GPU T4, Internet ON, `HF_TOKEN` secret.
+Replace `<COMMIT>` with the full commit hash Claude gives you. Adjust the two `/kaggle/input/...` paths if
+`!find /kaggle/input -maxdepth 3` shows them elsewhere.
+
+Cell A (setup):
+
+```python
+import os, pathlib, shutil, subprocess
+os.chdir("/kaggle/working")
+subprocess.run(["pip", "install", "-q", "torchxrayvision", "pydicom", "peft"], check=True)
+SHA = "<COMMIT>"
+code_dir = pathlib.Path("/kaggle/working/code")
+if code_dir.exists():
+    shutil.rmtree(code_dir)
+subprocess.run(["git", "clone", "-q", "--branch", "feat/data-integrity",
+                "https://github.com/saadsadi0164/chestxray-VLM.git", str(code_dir)], check=True)
+subprocess.run(["git", "-C", str(code_dir), "-c", "advice.detachedHead=false", "checkout", "-q", SHA], check=True)
+(code_dir / "BUNDLE_COMMIT.txt").write_text(SHA + "\n")
+from kaggle_secrets import UserSecretsClient
+tok = UserSecretsClient().get_secret("HF_TOKEN")
+os.environ.update({
+    "HF_TOKEN": tok, "HUGGINGFACE_HUB_TOKEN": tok,
+    "LOCKED_DIR": "/kaggle/input/datasets/saadsadi/chestxray-locked-testset",
+    "V31_JSON": "/kaggle/input/datasets/saadsadi/chestxray-v31-outputs/v3_test.json",
+})
+print("Code at", SHA)
+```
+
+Cell B (stages in order; stops at the first failure; never runs the test):
+
+```bash
+%%bash
+set -euo pipefail
+cd /kaggle/working/code
+for s in check data train calibrate; do
+  echo "########## STAGE=$s  $(date -u)"
+  STAGE=$s bash scripts/run_kaggle_backup.sh
+done
+echo "########## ALL DONE (test NOT run)  $(date -u)"
+```
+
+Then **Save Version -> Save & Run All (Commit) -> Save**, stop any live session, close the tab. When the version
+is complete, send Claude the log from `STAGE=calibrate` onwards, plus `vision_calib/go_no_go_calibrated.json`
+and `vision_calib/calibration_report.json` from the version's Output. The one-time test runs only after
+Claude reviews a `PASS_VALIDATION`.
+
+---
+
 ## One-Time Setup (Before Starting)
 
 ### 1. Build the code bundle on your Mac

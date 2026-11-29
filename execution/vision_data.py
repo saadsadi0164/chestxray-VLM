@@ -51,11 +51,19 @@ _MANIFEST_FORBIDDEN_KEYS = frozenset({"image_path", "study_id", "messages", "gt_
 CHESTXDET_FALLBACK_REQUIRED_UNANNOTATED = frozenset({"Nodule", "Pneumothorax"})
 
 
+# Amendment 01: a verified Normal study (empty labels, not SIIM) means every pathology is absent, so it
+# supervises all pathology classes as negative even where its source does not annotate them. Support
+# Devices is not a pathology and keeps its source mask; uncertain labels stay masked.
+IMPLIED_NORMAL_NEGATIVES = True
+_IMPLIED_NEGATIVE_EXCLUDED = frozenset({"Normal", "Support Devices"})
+
+
 def vision_aux_mask(rec: dict[str, Any]) -> torch.Tensor:
     """
     Vision-core supervision mask for one record: the source/uncertain mask from
-    `_sample_to_aux_mask`, then every class in `unannotated_labels` zeroed regardless of
-    whether it is listed as positive (that source cannot say anything about it).
+    `_sample_to_aux_mask`; for a Normal non-SIIM study, all pathology classes are additionally supervised
+    (implied negatives); finally every class in `unannotated_labels` is zeroed regardless of whether it
+    is listed as positive (that source cannot say anything about it).
     """
     labels = rec.get("labels")
     mask = _sample_to_aux_mask(
@@ -63,6 +71,11 @@ def vision_aux_mask(rec: dict[str, Any]) -> torch.Tensor:
         rec.get("uncertain_labels"),
         positive_labels=labels,
     )
+    if IMPLIED_NORMAL_NEGATIVES and not labels and canonical_source(rec.get("source")) != "SIIM":
+        uncertain = set(rec.get("uncertain_labels") or [])
+        for cls, idx in AUX_CLASS_TO_IDX.items():
+            if cls not in _IMPLIED_NEGATIVE_EXCLUDED and cls not in uncertain:
+                mask[idx] = 1.0
     for lbl in rec.get("unannotated_labels") or []:
         idx = AUX_CLASS_TO_IDX.get(lbl)
         if idx is not None:
