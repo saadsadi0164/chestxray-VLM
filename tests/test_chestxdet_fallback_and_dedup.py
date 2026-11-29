@@ -199,5 +199,39 @@ class TestRemoveTestDuplicates(unittest.TestCase):
             self.assertEqual(summary["splits"]["val.jsonl"]["rows_removed"], 0)
 
 
+class TestRgbaImages(unittest.TestCase):
+    def test_opaque_rgba_accepted_and_identical_to_rgb_after_preprocessing(self):
+        from execution.vision_core import preprocess_to_rgb_image
+        from execution.vision_data import _verify_and_hash_image
+        rng = np.random.default_rng(0)
+        rgb = rng.integers(0, 256, (512, 400, 3), dtype=np.uint8)
+        alpha = np.full((512, 400, 1), 255, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "opaque.png"
+            Image.fromarray(np.concatenate([rgb, alpha], axis=2), mode="RGBA").save(p)
+            _verify_and_hash_image(p, {})
+            same = np.array_equal(np.asarray(preprocess_to_rgb_image(p)),
+                                  np.asarray(preprocess_to_rgb_image(Image.fromarray(rgb, mode="RGB"))))
+            self.assertTrue(same)
+
+    def test_transparent_rgba_rejected(self):
+        from execution.vision_data import _verify_and_hash_image
+        arr = np.full((512, 400, 4), 200, dtype=np.uint8)
+        arr[0, 0, 3] = 254
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "transparent.png"
+            Image.fromarray(arr, mode="RGBA").save(p)
+            with self.assertRaisesRegex(ValueError, "transparent pixels"):
+                _verify_and_hash_image(p, {})
+
+    def test_other_modes_still_rejected(self):
+        from execution.vision_data import _verify_and_hash_image
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "la.png"
+            Image.new("LA", (512, 400)).save(p)
+            with self.assertRaisesRegex(ValueError, "Unsupported image mode"):
+                _verify_and_hash_image(p, {})
+
+
 if __name__ == "__main__":
     unittest.main()

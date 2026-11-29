@@ -38,7 +38,9 @@ LOGGER = logging.getLogger(__name__)
 
 VAL_SPLIT_SALT = "vision-val-v1:"
 ALLOWED_CANONICAL_SOURCES = ("ChestX-Det", "CheXpert", "PadChest-GR", "SIIM")
-ALLOWED_IMAGE_MODES = frozenset({"L", "I", "I;16", "RGB"})
+ALLOWED_IMAGE_MODES = frozenset({"L", "I", "I;16", "RGB", "RGBA"})
+# RGBA is accepted only when the alpha channel is fully opaque: preprocessing ignores alpha, so an
+# opaque RGBA image gives exactly the same model input as its RGB version. Any transparency fails.
 REQUIRED_LONG_SIDE = 512
 
 _CHESTXDET_FALLBACK_RE = re.compile(r"^chestxdet_(train|test)_\d{6}$")
@@ -329,7 +331,7 @@ def _validate_record_metadata(
 
 def _verify_and_hash_image(image_path: Path, cache: dict[str, str]) -> str:
     """
-    Verifies image existence, full decode (`im.load()`), mode in {L, I, I;16, RGB},
+    Verifies image existence, full decode (`im.load()`), mode in {L, I, I;16, RGB, opaque RGBA},
     and long side == 512 (`--vision-cache`). Returns SHA-256 of decoded pixel bytes.
 
     Note: these checks cannot prove an image was never contrast-normalized.
@@ -351,6 +353,13 @@ def _verify_and_hash_image(image_path: Path, cache: dict[str, str]) -> str:
                     f"{sorted(ALLOWED_IMAGE_MODES)} (dataset must be built with --vision-cache)"
                 )
             im.load()
+            if mode == "RGBA":
+                alpha_lo, _ = im.getchannel("A").getextrema()
+                if alpha_lo != 255:
+                    raise ValueError(
+                        f"RGBA image {image_path} has transparent pixels (min alpha {alpha_lo}); "
+                        "only fully opaque RGBA is accepted"
+                    )
             w, h = im.size
             if min(w, h) <= 0 or max(w, h) != REQUIRED_LONG_SIDE:
                 raise ValueError(
