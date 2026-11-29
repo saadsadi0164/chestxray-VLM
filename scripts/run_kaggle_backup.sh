@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ChestXStudio-VLM: One-stage-per-session Kaggle runner for Vision Core backup.
+# Usage: STAGE=<check|data|preflight|smoke|train|calibrate|test|restore> bash scripts/run_kaggle_backup.sh
+
+WORK="${WORK:-/kaggle/working}"
+IMG_DIR="${IMG_DIR:-${WORK}/vision_images}"
+DATA_DIR="${DATA_DIR:-${WORK}/vision_dataset}"
+SMOKE_DIR="${SMOKE_DIR:-${WORK}/vision_smoke}"
+TRAIN_DIR="${TRAIN_DIR:-${WORK}/vision_train}"
+CALIB_DIR="${CALIB_DIR:-${WORK}/vision_calib}"
+TEST_DIR="${TEST_DIR:-${WORK}/vision_test}"
+LOCKED_DIR="${LOCKED_DIR:-/kaggle/input/chestxray-locked-testset}"
+V31_JSON="${V31_JSON:-/kaggle/input/chestxray-v31-outputs/v3_test.json}"
+PREV_DIR="${PREV_DIR:-}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+TRAIN_TIME_LIMIT="${TRAIN_TIME_LIMIT:-11h}"
+STAGE="${STAGE:-}"
+
+VALID_STAGES="check data preflight smoke train calibrate test restore"
+RESOLVED_LOCKED_DIR=""
+RESOLVED_V31_JSON=""
+
+print_valid_stages() {
+  echo "Supported STAGE values: ${VALID_STAGES}" >&2
+}
+
+is_valid_stage() {
+  local s="$1"
+  local item=""
+  for item in ${VALID_STAGES}; do
+    if [[ "${item}" == "${s}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_locked_dir() {
+  if [[ -f "${LOCKED_DIR}/test_manifest.jsonl" ]]; then
+    if [[ ! -f "${LOCKED_DIR}/heldout_patient_ids.json" || ! -d "${LOCKED_DIR}/test_images" ]]; then
+      echo "ERROR: ${LOCKED_DIR} contains test_manifest.jsonl but is missing heldout_patient_ids.json or test_images/." >&2
+      return 1
+    fi
+    RESOLVED_LOCKED_DIR="${LOCKED_DIR}"
+    echo "Locked test set directory: ${RESOLVED_LOCKED_DIR}"
+    return 0
+  fi
+
+  if [[ ! -d "${LOCKED_DIR}" ]]; then
+    echo "ERROR: LOCKED_DIR does not exist: ${LOCKED_DIR}. Run 'find /kaggle/input -maxdepth 3' to inspect mounts." >&2
+    return 1
+  fi
+
+  local matches=()
+  local candidate=""
+  local dir_path=""
+  while IFS= read -r candidate; do
+    dir_path="$(dirname "${candidate}")"
+    if [[ -f "${dir_path}/heldout_patient_ids.json" && -d "${dir_path}/test_images" ]]; then
+      matches+=("${dir_path}")
+    fi
+  done < <(find "${LOCKED_DIR}" -maxdepth 3 -type f -name "test_manifest.jsonl" | sort)
+
+  if [[ "${#matches[@]}" -eq 0 ]]; then
+    echo "ERROR: No locked test set directory (containing test_manifest.jsonl, heldout_patient_ids.json, test_images/) found under ${LOCKED_DIR} (maxdepth 3)." >&2
+    return 1
+  fi
+  if [[ "${#matches[@]}" -gt 1 ]]; then
+    echo "ERROR: Ambiguous locked test set directories under ${LOCKED_DIR} (${#matches[@]} matches; expected 1):" >&2
+    printf '  - %s\n' "${matches[@]}" >&2
+    return 1
+  fi
+
+  RESOLVED_LOCKED_DIR="${matches[0]}"
+  echo "Located nested locked test set directory: ${RESOLVED_LOCKED_DIR}"
+}
+
+resolve_v31_json() {
+  if [[ -f "${V31_JSON}" ]]; then
+    RESOLVED_V31_JSON="${V31_JSON}"
+    echo "v3.1 results file: ${RESOLVED_V31_JSON}"
+    return 0
+  fi
+
+  local search_dir="${V31_DIR:-$(dirname "${V31_JSON}")}"
+  if [[ ! -d "${search_dir}" ]]; then
+    echo "ERROR: V31_JSON not found at ${V31_JSON} and directory ${search_dir} does not exist." >&2
+    return 1
+  fi
+
+  local matches=()
+  local candidate=""
+  while IFS= read -r candidate; do
+    matches+=("${candidate}")
+  done < <(find "${search_dir}" -maxdepth 3 -type f -name "v3_test.json" | sort)
+
+  if [[ "${#matches[@]}" -eq 0 ]]; then
+    echo "ERROR: No v3_test.json found under ${search_dir} (maxdepth 3)." >&2
+    return 1
+  fi
+  if [[ "${#matches[@]}" -gt 1 ]]; then
+    echo "ERROR: Ambiguous v3_test.json files under ${search_dir} (${#matches[@]} matches; expected 1):" >&2
+    printf '  - %s\n' "${matches[@]}" >&2
+    return 1
+  fi
+
+  RESOLVED_V31_JSON="${matches[0]}"
+  echo "Located nested v3.1 results file: ${RESOLVED_V31_JSON}"
+}
+
+parse_duration_seconds() {
+  local raw="$1"
+  if [[ "${raw}" =~ ^([0-9]+([.][0-9]+)?)([smhd]?)$ ]]; then
+    local num="${BASH_REMATCH[1]}"
+    local unit="${BASH_REMATCH[3]}"
+    awk -v n="${num}" -v u="${unit}" 'BEGIN {
+      if (u == "m") printf "%.6f\n", n * 60;
+      else if (u == "h") printf "%.6f\n", n * 3600;
+      else if (u == "d") printf "%.6f\n", n * 86400;
+      else printf "%.6f\n", n;
+    }'
+    return 0
+  fi
+  echo "ERROR: Invalid TRAIN_TIME_LIMIT format: ${raw}" >&2
+  return 1
+}
+
+run_with_timeout() {
+  local limit="$1"
+  shift
+  local rc=0
+
+  if command -v timeout >/dev/null 2>&1; then
+    if timeout "${limit}" "$@"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    return "${rc}"
+  fi
+
+  if command -v gtimeout >/dev/null 2>&1; then
+    if gtimeout "${limit}" "$@"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    return "${rc}"
+  fi
+
+  local secs=""
+  secs="$(parse_duration_seconds "${limit}")"
+  local marker_dir=""
+  marker_dir="$(mktemp -d)"
+  local timed_out_file="${marker_dir}/timed_out"
+
+  "$@" &
+  local cmd_pid=$!
+
+  (
+    sleep "${secs}" >/dev/null 2>&1 &
+    local sleep_pid=$!
+    trap 'kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
+    wait "${sleep_pid}" 2>/dev/null || true
+    : > "${timed_out_file}"
+    kill -TERM "${cmd_pid}" 2>/dev/null || true
+    sleep 1 >/dev/null 2>&1 || true
+    kill -KILL "${cmd_pid}" 2>/dev/null || true
+  ) >/dev/null 2>&1 &
+  local watcher_pid=$!
+
+  if wait "${cmd_pid}"; then
+    rc=0
+  else
+    rc=$?
+  fi
+
+  kill -TERM "${watcher_pid}" 2>/dev/null || true
+  wait "${watcher_pid}" 2>/dev/null || true
+
+  if [[ -f "${timed_out_file}" ]]; then
+    rc=124
+  fi
+  rm -rf "${marker_dir}"
+  return "${rc}"
+}
+
+stage_check() {
+  echo "=== [STAGE=check] Environment & Locked Test Set Verification ==="
+  if [[ -f "BUNDLE_COMMIT.txt" ]]; then
+    echo "Bundle commit: $(cat BUNDLE_COMMIT.txt)"
+  else
+    echo "Bundle commit: (BUNDLE_COMMIT.txt not present)"
+  fi
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    echo "GPU(s):"
+    nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "  (nvidia-smi query failed)"
+  else
+    echo "GPU(s): (nvidia-smi unavailable)"
+  fi
+
+  mkdir -p "${WORK}"
+  echo "Disk space (${WORK}):"
+  df -h "${WORK}"
+
+  resolve_locked_dir
+  if [[ -e "${V31_JSON}" || -d "${V31_DIR:-$(dirname "${V31_JSON}")}" ]]; then
+    resolve_v31_json
+  else
+    echo "v3.1 results mount not present yet (${V31_JSON}); will be required in STAGE=test."
+  fi
+
+  "${PYTHON_BIN}" execution/verify_locked_testset.py \
+    --verify \
+    --manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl" \
+    --patient-ids "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --images-dir "${RESOLVED_LOCKED_DIR}/test_images" \
+    --hash-file directives/locked_testset_sha256.json
+}
+
+stage_preflight() {
+  echo "=== [STAGE=preflight] Fail-Closed Input & Val-Split Checks (No Model Load) ==="
+  "${PYTHON_BIN}" -c '
+import sys
+from execution.vision_data import validate_and_split_inputs
+from execution.vision_metrics import InsufficientDataError, check_val_group_counts
+
+train_jsonl, val_jsonl, excl_json = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    split_res = validate_and_split_inputs(
+        train_jsonl=train_jsonl,
+        val_jsonl=val_jsonl,
+        exclude_patients_json=excl_json,
+        write_outputs=False,
+    )
+    group_counts = check_val_group_counts(
+        split_res["val_select_records"],
+        split_res["val_calib_records"],
+    )
+except InsufficientDataError as exc:
+    print(f"PREFLIGHT FAILED (insufficient validation data): {exc}", file=sys.stderr)
+    raise SystemExit(1)
+except Exception as exc:
+    msg = str(exc)
+    if "ChestX-Det fallback ID" in msg:
+        print(f"PREFLIGHT FAILED (ChestX-Det official labels failed to load): {msg}", file=sys.stderr)
+    elif "CheXpert fallback ID" in msg:
+        print(f"PREFLIGHT FAILED (CheXpert rows lack real patient_id): {msg}", file=sys.stderr)
+    else:
+        print(f"PREFLIGHT FAILED: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+counts = split_res["manifest"]["counts"]
+tr = counts["train"]
+vs = counts["val_select"]
+vc = counts["val_calib"]
+print(
+    "Preflight OK: train=%s rows (%s patients), val_select=%s rows, val_calib=%s rows"
+    % (tr["rows"], tr["unique_patients"], vs["rows"], vc["rows"])
+)
+print(
+    "Priority groups status: %s (low_count_groups=%s)"
+    % (group_counts["low_count_flag"], group_counts["low_count_groups"])
+)
+' "${DATA_DIR}/train.jsonl" "${DATA_DIR}/val.jsonl" "${DATA_DIR}/heldout_patient_ids.json"
+}
+
+stage_data() {
+  echo "=== [STAGE=data] Building Leak-Free Vision Cache Dataset ==="
+  if [[ -e "${DATA_DIR}" ]]; then
+    echo "ERROR: Refuse to overwrite existing DATA_DIR: ${DATA_DIR}" >&2
+    return 1
+  fi
+
+  resolve_locked_dir
+
+  "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
+    --chestx-det \
+    --padchest-gr \
+    --chexpert-hf \
+    --siim-pneumo \
+    --max-per-source 3500 \
+    --max-padchest 1500 \
+    --exclude-patients-json "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --format-version v3 \
+    --pure-ratio 0.80 \
+    --cad-aligned-ratio 0.10 \
+    --max-normal-ratio 0.20 \
+    --min-class-count 400 \
+    --strict-min-class \
+    --image-size 512 \
+    --vision-cache \
+    --img-cache-dir "${IMG_DIR}" \
+    --out-dir "${DATA_DIR}"
+
+  mkdir -p "${DATA_DIR}"
+  if [[ -f "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" ]]; then
+    cp "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" "${DATA_DIR}/heldout_patient_ids.json"
+  fi
+
+  "${PYTHON_BIN}" execution/verify_locked_testset.py \
+    --check-duplicates \
+    --manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl" \
+    --patient-ids "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --images-dir "${RESOLVED_LOCKED_DIR}/test_images" \
+    --compare-jsonl "${DATA_DIR}/train.jsonl" "${DATA_DIR}/val.jsonl" \
+    --dup-report-json "${DATA_DIR}/test_duplicate_check.json"
+
+  "${PYTHON_BIN}" -c '
+import json, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print(f"ERROR: Missing duplicate report JSON: {p}", file=sys.stderr)
+    raise SystemExit(1)
+with open(p, "r", encoding="utf-8") as fh:
+    rep = json.load(fh)
+exact = int(rep.get("exact_match_count", 0))
+near = int(rep.get("perceptual_match_count", 0))
+print(f"Near-duplicate candidates (for manual review): {near}")
+print(f"Exact duplicate matches: {exact}")
+if exact > 0:
+    print(f"ERROR: Found {exact} exact duplicate(s) against locked test set; see {p}", file=sys.stderr)
+    raise SystemExit(1)
+' "${DATA_DIR}/test_duplicate_check.json"
+
+  stage_preflight
+}
+
+stage_smoke() {
+  echo "=== [STAGE=smoke] 20-Step Dry Run & Timing Projection ==="
+  if [[ -e "${SMOKE_DIR}" ]]; then
+    echo "ERROR: Refuse to overwrite existing SMOKE_DIR: ${SMOKE_DIR}" >&2
+    return 1
+  fi
+
+  "${PYTHON_BIN}" execution/train_vision_core.py \
+    --train-jsonl "${DATA_DIR}/train.jsonl" \
+    --val-jsonl "${DATA_DIR}/val.jsonl" \
+    --exclude-patients-json "${DATA_DIR}/heldout_patient_ids.json" \
+    --output-dir "${SMOKE_DIR}" \
+    --dry-run-steps 20
+
+  "${PYTHON_BIN}" -c '
+import json, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print(f"ERROR: Missing smoke run_config.json: {p}", file=sys.stderr)
+    raise SystemExit(1)
+with open(p, "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+sec = float(cfg.get("dry_run_profile", {}).get("total_projected_seconds", 0.0))
+print(f"Projected full 10-epoch run time: {sec / 3600.0:.2f} hours ({sec / 60.0:.1f} minutes, {sec:.1f}s)")
+' "${SMOKE_DIR}/run_config.json"
+}
+
+stage_train() {
+  echo "=== [STAGE=train] Full Vision Core Training (Limit: ${TRAIN_TIME_LIMIT}) ==="
+  local train_args=(
+    execution/train_vision_core.py
+    --train-jsonl "${DATA_DIR}/train.jsonl"
+    --val-jsonl "${DATA_DIR}/val.jsonl"
+    --exclude-patients-json "${DATA_DIR}/heldout_patient_ids.json"
+    --output-dir "${TRAIN_DIR}"
+  )
+
+  if [[ -f "${TRAIN_DIR}/last_state.pt" ]]; then
+    echo "Resuming from ${TRAIN_DIR}/last_state.pt"
+    train_args+=(--resume)
+  else
+    if [[ -e "${TRAIN_DIR}" ]]; then
+      if [[ ! -d "${TRAIN_DIR}" ]]; then
+        echo "ERROR: TRAIN_DIR exists and is not a directory: ${TRAIN_DIR}" >&2
+        return 1
+      fi
+      if [[ -n "$(ls -A "${TRAIN_DIR}")" ]]; then
+        echo "ERROR: TRAIN_DIR is not empty and has no last_state.pt: ${TRAIN_DIR}" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  local rc=0
+  if run_with_timeout "${TRAIN_TIME_LIMIT}" "${PYTHON_BIN}" "${train_args[@]}"; then
+    rc=0
+  else
+    rc=$?
+  fi
+
+  if [[ "${rc}" -eq 124 ]]; then
+    echo "Time limit reached; last completed epoch is saved. Run STAGE=restore then STAGE=train in the next session."
+    return 0
+  fi
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Training exited with code ${rc}" >&2
+    return "${rc}"
+  fi
+}
+
+stage_calibrate() {
+  echo "=== [STAGE=calibrate] Offline val_calib Calibration & Validation Gates ==="
+  "${PYTHON_BIN}" execution/calibrate_vision_core.py \
+    --train-output-dir "${TRAIN_DIR}" \
+    --out-dir "${CALIB_DIR}"
+
+  "${PYTHON_BIN}" -c '
+import json, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print(f"ERROR: Missing calibration output: {p}", file=sys.stderr)
+    raise SystemExit(1)
+with open(p, "r", encoding="utf-8") as fh:
+    rep = json.load(fh)
+ag = rep.get("auroc_gate", {})
+sg = rep.get("sensitivity_gate", {})
+op = rep.get("operating_point", {})
+print("Calibration overall :", rep.get("overall"))
+print("Calibration status  :", rep.get("status"))
+print("AUROC gate          : %s (val_select=%s, val_calib=%s)" % (ag.get("status"), ag.get("val_select"), ag.get("val_calib")))
+if sg.get("reason"):
+    print("Sensitivity gate    : %s (value=%s, reason=%s)" % (sg.get("status"), sg.get("value"), sg.get("reason")))
+else:
+    print("Sensitivity gate    : %s (value=%s)" % (sg.get("status"), sg.get("value")))
+print("Operating point     : feasible_q_exists=%s (chosen_q=%s)" % (op.get("feasible_q_exists"), op.get("chosen_q")))
+' "${CALIB_DIR}/go_no_go_calibrated.json"
+}
+
+stage_test() {
+  echo "=== [STAGE=test] One-Time Locked Test Evaluation ==="
+  local go_no_go_path="${CALIB_DIR}/go_no_go_calibrated.json"
+  if [[ ! -f "${go_no_go_path}" ]]; then
+    echo "ERROR: Refusing STAGE=test (without calling Python): missing ${go_no_go_path}." >&2
+    return 1
+  fi
+  local compact_json=""
+  compact_json="$(tr -d '[:space:]' < "${go_no_go_path}")"
+  if [[ "${compact_json}" != *'"overall":"PASS_VALIDATION"'* || "${compact_json}" == *'"overall":"FAIL"'* ]]; then
+    echo "ERROR: Refusing STAGE=test (without calling Python): ${go_no_go_path} does not report PASS_VALIDATION." >&2
+    return 1
+  fi
+
+  resolve_locked_dir
+  resolve_v31_json
+
+  "${PYTHON_BIN}" execution/run_backup_test.py \
+    --calib-dir "${CALIB_DIR}" \
+    --train-output-dir "${TRAIN_DIR}" \
+    --reports-dir "${RESOLVED_LOCKED_DIR}" \
+    --hash-file directives/locked_testset_sha256.json \
+    --decision-rule directives/DECISION_RULE.md \
+    --v31-results "${RESOLVED_V31_JSON}" \
+    --out-dir "${TEST_DIR}"
+
+  "${PYTHON_BIN}" -c '
+import json, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print(f"ERROR: Missing decision.json: {p}", file=sys.stderr)
+    raise SystemExit(1)
+with open(p, "r", encoding="utf-8") as fh:
+    dec = json.load(fh)
+print("DECISION:", dec.get("decision"))
+' "${TEST_DIR}/decision.json"
+}
+
+stage_restore() {
+  echo "=== [STAGE=restore] Restoring Session State from PREV_DIR ==="
+  if [[ -z "${PREV_DIR}" || ! -d "${PREV_DIR}" ]]; then
+    echo "ERROR: PREV_DIR must point to an existing previous session directory (got: '${PREV_DIR}')." >&2
+    return 1
+  fi
+
+  local dirs=("vision_images" "vision_dataset" "vision_smoke" "vision_train" "vision_calib")
+  local d=""
+  local found=0
+
+  for d in "${dirs[@]}"; do
+    if [[ -d "${PREV_DIR}/${d}" ]]; then
+      found=$((found + 1))
+      if [[ -e "${WORK}/${d}" ]]; then
+        echo "ERROR: Refuse to overwrite existing restore target: ${WORK}/${d}" >&2
+        return 1
+      fi
+    fi
+  done
+
+  if [[ "${found}" -eq 0 ]]; then
+    echo "ERROR: No restorable session folders found inside ${PREV_DIR} (expected any of: ${dirs[*]})." >&2
+    return 1
+  fi
+
+  mkdir -p "${WORK}"
+  for d in "${dirs[@]}"; do
+    if [[ -d "${PREV_DIR}/${d}" ]]; then
+      cp -a "${PREV_DIR}/${d}" "${WORK}/${d}"
+      echo "Restored ${PREV_DIR}/${d} -> ${WORK}/${d}"
+    fi
+  done
+
+  if [[ -f "${DATA_DIR}/train.jsonl" || -f "${DATA_DIR}/val.jsonl" ]]; then
+    "${PYTHON_BIN}" -c '
+import json, os, sys
+checked = 0
+missing = []
+for jp in sys.argv[1:]:
+    if not os.path.isfile(jp):
+        continue
+    with open(jp, "r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh, 1):
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            img = obj.get("image_path")
+            checked += 1
+            if not isinstance(img, str) or not os.path.isfile(img):
+                missing.append(f"{jp}:{idx} -> {img!r}")
+if missing:
+    print(f"ERROR: Restore missing {len(missing)} image file(s):", file=sys.stderr)
+    for item in missing[:10]:
+        print(f"  - {item}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"Verified {checked} restored dataset image paths exist on disk.")
+' "${DATA_DIR}/train.jsonl" "${DATA_DIR}/val.jsonl"
+  fi
+}
+
+run_stage() {
+  case "$1" in
+    check) stage_check ;;
+    data) stage_data ;;
+    preflight) stage_preflight ;;
+    smoke) stage_smoke ;;
+    train) stage_train ;;
+    calibrate) stage_calibrate ;;
+    test) stage_test ;;
+    restore) stage_restore ;;
+    *)
+      echo "ERROR: Unknown STAGE '$1'." >&2
+      print_valid_stages
+      return 2
+      ;;
+  esac
+}
+
+if [[ -z "${STAGE}" ]] || ! is_valid_stage "${STAGE}"; then
+  echo "ERROR: Unknown or empty STAGE='${STAGE}'." >&2
+  print_valid_stages
+  exit 2
+fi
+
+LOG_DIR="${WORK}/logs"
+mkdir -p "${LOG_DIR}"
+UTC_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+LOG_FILE="${LOG_DIR}/${STAGE}_${UTC_TS}.log"
+
+run_stage "${STAGE}" 2>&1 | tee -a "${LOG_FILE}"

@@ -1,0 +1,195 @@
+# Kaggle Backup Runbook (Owner Guide)
+
+This guide walks through training, validating, and (only if validation passes) testing the Vision Core backup on a Kaggle T4 GPU without editing code.
+
+> **Important Live Session Warning**
+> - **Files disappear when a live (interactive) Kaggle session ends**, so you MUST download all output folders before closing the session.
+> - **Kaggle stops any session automatically after 12 hours.** Do not start `STAGE=train` in a live session unless Claude confirms from your `STAGE=smoke` timing projection that the full run + calibration + test will finish well inside your remaining 12-hour window (otherwise use the Fallback Saved-Version method at the bottom).
+
+---
+
+## One-Time Setup (Before Starting)
+
+### 1. Build the code bundle on your Mac
+In Terminal inside `/Users/saadsadi/Desktop/chestxray-task01`, run:
+
+```bash
+bash scripts/make_kaggle_bundle.sh
+```
+
+Note the printed zip path (`.tmp/kaggle_bundle/chestxray_code_<short sha>.zip`) and its SHA-256. The bundle includes only committed code files (never `.tmp/`, weights, or data).
+
+### 2. Create three private Kaggle datasets
+Upload these as **private** datasets on Kaggle:
+
+1. **Code bundle** (`chestxray-backup-code`): upload the `.zip` file created in Step 1.
+2. **`chestxray-locked-testset`**: upload all files from `/Users/saadsadi/Desktop/chestxray-locked-backup` (`test_manifest.jsonl`, `heldout_patient_ids.json`, and the `test_images/` folder).
+3. **`chestxray-v31-outputs`**: upload `v3_test.json` from `/Users/saadsadi/Desktop/chestxray-v31-results/v3_test.json`.
+
+### 3. Notebook settings
+In your Kaggle notebook:
+- **Accelerator**: **GPU T4** (or T4 x2; the trainer uses `cuda:0` automatically).
+- **Internet**: **ON** (needed for streaming HuggingFace datasets in `STAGE=data` and downloading RAD-DINO weights).
+- **Secrets**: attach the **exact same HuggingFace token secret** (`HF_TOKEN`) as your v3.1 notebook.
+- **Inputs**: attach `chestxray-backup-code`, `chestxray-locked-testset`, and `chestxray-v31-outputs`.
+
+---
+
+## Main Path: Single Live (Interactive) Kaggle Session
+
+Open **one live (interactive) notebook session** with **GPU T4** and **Internet ON**, and run the cells below **by hand, one cell at a time**.
+
+### Step 1: Setup Cells (Run First)
+
+Cell 1 (Python) loads `HF_TOKEN` from your Kaggle secret into the environment, unpacks the code bundle into `/kaggle/working/code`, and sets the working directory:
+
+```python
+import os
+import pathlib
+import shutil
+import zipfile
+from kaggle_secrets import UserSecretsClient
+
+# Load HF token from the same Kaggle secret used by v3.1
+secret_client = UserSecretsClient()
+hf_token = secret_client.get_secret("HF_TOKEN")
+os.environ["HF_TOKEN"] = hf_token
+os.environ["HUGGINGFACE_HUB_TOKEN"] = hf_token
+
+code_dir = pathlib.Path("/kaggle/working/code")
+if code_dir.exists():
+    shutil.rmtree(code_dir)
+code_dir.mkdir(parents=True, exist_ok=True)
+
+bundle_mount = pathlib.Path("/kaggle/input/chestxray-backup-code")
+zips = sorted(bundle_mount.rglob("*.zip"))
+if zips:
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        zf.extractall(code_dir)
+    print(f"Unzipped code bundle {zips[0]} -> {code_dir}")
+else:
+    # Handle Kaggle datasets that were auto-unpacked on upload
+    candidates = [p for p in bundle_mount.rglob("execution") if p.is_dir()]
+    if not candidates:
+        raise FileNotFoundError(f"Could not locate code bundle inside {bundle_mount}")
+    src_root = candidates[0].parent
+    for item in src_root.iterdir():
+        dst = code_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst)
+        else:
+            shutil.copy2(item, dst)
+    print(f"Copied unpacked code folder {src_root} -> {code_dir}")
+
+os.chdir(code_dir)
+print("Working directory:", os.getcwd())
+```
+
+Cell 2 (diagnostic path check — copy and send this to Claude if any input path error occurs):
+
+```bash
+!find /kaggle/input -maxdepth 3
+```
+
+### Step 2: Check, Data Build, and Smoke Run (One Cell at a Time)
+
+Run each cell and wait for it to finish before running the next:
+
+```bash
+!cd /kaggle/working/code && STAGE=check bash scripts/run_kaggle_backup.sh
+```
+
+```bash
+!cd /kaggle/working/code && STAGE=data bash scripts/run_kaggle_backup.sh
+```
+
+```bash
+!cd /kaggle/working/code && STAGE=smoke bash scripts/run_kaggle_backup.sh
+```
+
+#### If `STAGE=preflight` (run automatically at the end of `STAGE=data`) stops:
+Do **not** edit any code or manifests. Copy the screen output, `/kaggle/working/logs/data_*.log`, and the output of `!find /kaggle/input -maxdepth 3`, and send them to Claude:
+- **ChestX-Det fallback IDs**: official Deepwise JSON annotations failed to download cleanly while streaming ChestX-Det.
+- **CheXpert real patient IDs missing**: a streamed CheXpert row lacked a real patient identifier.
+- **`INSUFFICIENT_DATA`**: one of the priority pathology groups had 0 positives or 0 negatives in `val_select` or `val_calib`.
+- **Duplicate check stopped on exact match**: an exact normalized duplicate was found against the locked test set (`test_duplicate_check.json`).
+
+#### **STOP HERE** after `smoke` finishes:
+Keep your live session open and send Claude:
+1. The printed output from `check`, `data`, and `smoke` (especially near-duplicate counts and the **projected full-run time**).
+2. `/kaggle/working/vision_smoke/run_config.json` (and `/kaggle/working/logs/smoke_*.log`).
+
+Wait for Claude to confirm whether full training + calibration fits comfortably inside your remaining 12-hour live session. (If it will **not** fit, switch to the Fallback Saved-Version method below.)
+
+### Step 3: Train and Calibrate (Same Live Session, Only After Claude Confirms Timing Fits)
+
+Run these two cells one at a time in the **same live session**:
+
+```bash
+!cd /kaggle/working/code && STAGE=train bash scripts/run_kaggle_backup.sh
+```
+
+```bash
+!cd /kaggle/working/code && STAGE=calibrate bash scripts/run_kaggle_backup.sh
+```
+
+#### **STOP HERE** after `calibrate` finishes:
+**Keep the live session open** and send Claude:
+1. The printed `Calibration overall`, `AUROC gate`, `Sensitivity gate`, and `Operating point` output.
+2. `/kaggle/working/vision_calib/go_no_go_calibrated.json`
+3. `/kaggle/working/vision_calib/calibration_report.json`
+4. `/kaggle/working/logs/calibrate_*.log`
+
+**Do NOT run `STAGE=test` until Claude reviews and approves the `calibrate` results.**
+If `go_no_go_calibrated.json` says `FAIL`, do **not** run `STAGE=test` — proceed straight to Step 5 to download your training/calibration outputs.
+
+### Step 4: One-Time Locked Test (Same Live Session, Only After Claude Approves `calibrate`)
+
+> **One-Time Rule**
+> `STAGE=test` must be run **once and only once**. Never re-run `STAGE=test` if it fails or returns `SHIP_NEITHER`.
+
+```bash
+!cd /kaggle/working/code && STAGE=test bash scripts/run_kaggle_backup.sh
+```
+
+`STAGE=test` verifies `PASS_VALIDATION` before loading the model, scores both the backup and v3.1 identically from report text, and prints only the `DECISION:` line.
+
+### Step 5: Download Everything Before Closing the Live Session
+
+Files in `/kaggle/working` **disappear as soon as the live session closes** (or when Kaggle stops it at 12 hours). Before ending the session, download all of these from `/kaggle/working`:
+
+- `/kaggle/working/vision_test/` (all files: `backup_vs_v31.md`, `decision.json`, `backup_test.json`, `v31_rescored.json`, `backup_reports.jsonl`, `preregistration.json`, `TEST_RUN_STARTED.json`)
+- `/kaggle/working/vision_calib/` (all files: `go_no_go_calibrated.json`, `calibration_report.json`, `thresholds.json`, `val_calib_probabilities.jsonl`, `val_calib_reports.jsonl`)
+- `/kaggle/working/vision_train/`:
+  - `go_no_go.json`
+  - `run_config.json`
+  - `epoch_metrics.jsonl`
+  - `vision_core.pt`
+- `/kaggle/working/logs/` (all stage log files)
+
+Optional single-archive convenience cell to bundle those exact deliverables in `/kaggle/working/backup_deliverables.tar.gz` for one-click download from Kaggle's `/kaggle/working` file browser:
+
+```bash
+!tar -czvf /kaggle/working/backup_deliverables.tar.gz -C /kaggle/working \
+  vision_test vision_calib logs \
+  vision_train/go_no_go.json \
+  vision_train/run_config.json \
+  vision_train/epoch_metrics.jsonl \
+  vision_train/vision_core.pt
+```
+
+Send `backup_vs_v31.md`, `decision.json`, and the logs to Claude.
+
+---
+
+## Fallback Method: Multi-Session Saved Versions (`Save & Run All` + `STAGE=restore`)
+
+Use this **only if** `STAGE=smoke` shows training will not fit in one 12-hour live session.
+With this method, **each session is run via `Save Version -> Save & Run All (Commit)`** with **only that session's cells enabled**, because interactive runs without saving a version do not persist `/kaggle/working` into a new session's input dataset.
+
+1. **Session 1 (Check + Data + Smoke)**: keep Setup cells + `STAGE=check`, `STAGE=data`, `STAGE=smoke` -> **Save Version -> Save & Run All (Commit)**. Send `smoke` timing to Claude.
+2. **Session 2 (Training — repeat until all 10 epochs complete)**: attach the previous saved version's output as an input dataset (`find /kaggle/input -maxdepth 3` to verify its mount path), keep Setup cells + `PREV_DIR=/kaggle/input/<PREV_VERSION_DIR> STAGE=restore bash scripts/run_kaggle_backup.sh` + `STAGE=train bash scripts/run_kaggle_backup.sh` enabled, and **Save Version -> Save & Run All (Commit)**.
+   - `STAGE=train` runs under `timeout ${TRAIN_TIME_LIMIT:-11h}` so the commit finishes cleanly before 12 hours and saves `last_state.pt`.
+   - If training stopped at the 11-hour cutoff, repeat Session 2 restoring the newest Session 2 output (`--resume` is added automatically when `last_state.pt` exists) until `vision_core.pt` and `go_no_go.json` exist.
+3. **Session 3 (Calibration)**: attach the completed training version's output, run `STAGE=restore` + `STAGE=calibrate` via **Save & Run All (Commit)**. Send calibration files to Claude and wait for approval.
+4. **Session 4 (One-Time Locked Test — only after Claude approves)**: attach the calibration version's output (keeping `chestxray-locked-testset` and `chestxray-v31-outputs` attached), run `STAGE=restore` + `STAGE=test` **once** via **Save & Run All (Commit)**, then download the saved outputs (`vision_test/`, `vision_calib/`, `vision_train/`, `logs/`).
