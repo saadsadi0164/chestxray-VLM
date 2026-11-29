@@ -40,6 +40,21 @@ import json, sys
 with open(sys.argv[1], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[2:]) + "\\n")
 ' {shlex.quote(str(log_path))} "$@"
+if [[ "${{1:-}}" == "execution/nih_test_twins.py" ]]; then
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--out-report" ]]; then printf '{{"excluded_nih_patients": []}}' > "$a"; fi
+    if [[ "$prev" == "--out-exclusions" ]]; then printf '{{"patient_ids": ["p1"]}}' > "$a"; fi
+    prev="$a"
+  done
+fi
+if [[ "${{1:-}}" == "execution/remove_val_twins.py" ]]; then
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; fi
+    prev="$a"
+  done
+fi
 exit {int(exit_code)}
 """
     return _write_executable(py_stub, script)
@@ -91,7 +106,10 @@ class TestKaggleBackupScripts(unittest.TestCase):
             "LOCKED_DIR": str(root / "locked_input"),
             "V31_JSON": str(root / "v31_input" / "v3_test.json"),
             "PYTHON_BIN": str(py_bin),
+            "NIH_DIR": str(root / "nih_input"),
+            "MIN_FREE_GB_DATA": "0",
         })
+        (root / "nih_input").mkdir(parents=True, exist_ok=True)
         return env
 
     def _run_stage(self, stage: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -139,16 +157,29 @@ class TestKaggleBackupScripts(unittest.TestCase):
             for extra in ("--siim-train-negatives", "--max-oversample-factor", "--val-ratio"):
                 self.assertIn(extra, build_args)
             self.assertEqual(build_args[build_args.index("--max-oversample-factor") + 1], "5")
-            self.assertEqual(build_args[build_args.index("--val-ratio") + 1], "0.20")
+            # Study 2 (STUDY2_PREREG.md): scaled data; PadChest cap raised (replaces the v3.1 value 1500).
+            self.assertEqual([build_args[k + 1] for k, a in enumerate(build_args) if a == "--source-val-ratio"],
+                             ["padchest=0.25", "nih=0"])
+            study2 = {"--val-ratio": "0.10", "--nih-root": env["NIH_DIR"],
+                      "--max-nih": "20000", "--max-chexpert": "25000", "--max-padchest": "10000",
+                      "--chexpert-u-ones": "Atelectasis,Edema"}
+            for flag, val in study2.items():
+                self.assertEqual(build_args.count(flag), 1, msg=flag)
+                self.assertEqual(build_args[build_args.index(flag) + 1], val, msg=flag)
             while i < len(v3_flags):
                 flag = v3_flags[i]
                 if flag == "--chestx-det":
                     i += 1
                     continue
+                if flag == "--max-padchest":
+                    i += 2
+                    continue
                 self.assertIn(flag, build_args, msg=f"Missing v3.1 flag {flag}")
                 if flag == "--exclude-patients-json":
+                    # Study 2: held-out patients + NIH patients with a twin of a locked-test image.
                     pos = build_args.index(flag)
-                    self.assertEqual(build_args[pos + 1], str(locked / "heldout_patient_ids.json"))
+                    self.assertEqual(build_args[pos + 1],
+                                     str(Path(env["WORK"]) / "study2_exclusions" / "train_exclusion_patient_ids.json"))
                     i += 2
                 elif flag == "--img-cache-dir":
                     pos = build_args.index(flag)
@@ -166,6 +197,18 @@ class TestKaggleBackupScripts(unittest.TestCase):
                     i += 1
             self.assertIn("--vision-cache", build_args)
 
+            # Study 2: NIH twin check runs first, against the locked set, merging the held-out IDs.
+            twin_calls = [c for c in calls if c and c[0] == "execution/nih_test_twins.py"]
+            self.assertEqual(len(twin_calls), 1)
+            tw = twin_calls[0]
+            self.assertEqual(tw[tw.index("--nih-root") + 1], env["NIH_DIR"])
+            self.assertEqual(tw[tw.index("--manifest") + 1], str(locked / "test_manifest.jsonl"))
+            self.assertEqual(tw[tw.index("--images-dir") + 1], str(locked / "test_images"))
+            self.assertEqual(tw[tw.index("--heldout-patient-ids") + 1], str(locked / "heldout_patient_ids.json"))
+            self.assertLess(calls.index(tw), calls.index(build_calls[0]))
+            for name in ("nih_test_twins.json", "train_exclusion_patient_ids.json"):
+                self.assertTrue((Path(env["DATA_DIR"]) / name).is_file(), msg=name)
+
             # Duplicate check call against locked set -> test_duplicate_check.json
             # Check -> remove flagged train/val rows -> re-check (must be clean) -> preflight
             dup_calls = [c for c in calls if c and c[0] == "execution/verify_locked_testset.py"]
@@ -180,7 +223,8 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(len(dedup_calls), 1)
             self.assertEqual(
                 dedup_calls[0][1:],
-                ["--report", str(Path(env["DATA_DIR"]) / "test_duplicate_check.json"), "--data-dir", env["DATA_DIR"]],
+                ["--report", str(Path(env["DATA_DIR"]) / "test_duplicate_check.json"), "--data-dir", env["DATA_DIR"],
+                 "--expand-patient-source", "nih"],
             )
             order = [c[0] for c in calls if c and c[0] in (
                 "execution/verify_locked_testset.py", "execution/remove_test_duplicates.py")]
@@ -193,8 +237,14 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(len(after_checks), 1)
             self.assertEqual(after_checks[0][2], str(Path(env["DATA_DIR"]) / "test_duplicate_check_after.json"))
 
-            # Preflight runs at end of data
-            self.assertTrue(any(c and c[0] == "-c" and "validate_and_split_inputs" in c[1] for c in calls))
+            # Preflight runs at end of data, after the SIIM-validation twin removal
+            vt = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"]
+            self.assertEqual(len(vt), 1)
+            self.assertEqual(vt[0][1:], ["--data-dir", env["DATA_DIR"], "--val-source", "SIIM",
+                                         "--train-source", "NIH-CXR14"])
+            pre = next(i for i, c in enumerate(calls) if c and c[0] == "-c" and "validate_and_split_inputs" in c[1])
+            self.assertLess(calls.index(vt[0]), pre)
+            self.assertGreater(calls.index(vt[0]), calls.index(dup_calls[1]))
 
             # Copied heldout_patient_ids.json into DATA_DIR so downstream stages never touch LOCKED_DIR
             self.assertTrue((Path(env["DATA_DIR"]) / "heldout_patient_ids.json").is_file())
@@ -309,7 +359,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
                 "--train-output-dir": env["TRAIN_DIR"],
                 "--reports-dir": str(locked),
                 "--hash-file": "directives/locked_testset_sha256.json",
-                "--decision-rule": "directives/DECISION_RULE.md",
+                "--decision-rule": "directives/STUDY2_PREREG.md",
                 "--v31-results": str(v31_path),
                 "--out-dir": env["TEST_DIR"],
             }
@@ -642,6 +692,21 @@ fi
 if [[ "$1" == "-c" ]]; then
   case "$2" in *"removal:"*) exec {real_py} "$@";; esac
 fi
+if [[ "${{1:-}}" == "execution/nih_test_twins.py" ]]; then
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--out-report" ]]; then printf '{{"excluded_nih_patients": []}}' > "$a"; fi
+    if [[ "$prev" == "--out-exclusions" ]]; then printf '{{"patient_ids": ["p1"]}}' > "$a"; fi
+    prev="$a"
+  done
+fi
+if [[ "${{1:-}}" == "execution/remove_val_twins.py" ]]; then
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; fi
+    prev="$a"
+  done
+fi
 exit 0
 """
                     fake_py = _write_executable(root / "bin" / "dispatch_py.sh", stub)
@@ -661,7 +726,7 @@ exit 0
 
 
     def test_11_smoke_and_train_pass_amendment01_schedule(self) -> None:
-        expected = ["--stage-a-epochs", "4", "--stage-b-epochs", "4", "--stage-b-backbone-lr", "1e-5",
+        expected = ["--stage-a-epochs", "3", "--stage-b-epochs", "4", "--stage-b-backbone-lr", "1e-5",
                     "--asl-gamma-neg", "2", "--selection-metric", "source_stratified"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -711,6 +776,186 @@ exec {real_py} "$@"
             res = self._run_stage("calibrate", env)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("produced no go_no_go_calibrated.json", res.stdout + res.stderr)
+
+
+
+    def test_14_study2_calibrate_test_and_cleanup_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            cdir = Path(env["CALIB_DIR"])
+            cdir.mkdir(parents=True)
+            (cdir / "go_no_go_calibrated.json").write_text('{"overall":"PASS_VALIDATION"}', encoding="utf-8")
+            self._run_stage("calibrate", env)
+            cal = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/calibrate_vision_core.py"][0]
+            self.assertEqual([cal[i + 1] for i, a in enumerate(cal) if a == "--operating-source"],
+                             ["CheXpert", "PadChest-GR", "SIIM"])
+            self.assertEqual([cal[i + 1] for i, a in enumerate(cal) if a == "--per-source-fa"], ["CheXpert", "PadChest-GR"])
+            v31 = Path(env["V31_JSON"])
+            v31.parent.mkdir(parents=True)
+            v31.write_text("{}", encoding="utf-8")
+            call_log.unlink()
+            self._run_stage("test", env)
+            tst = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/run_backup_test.py"][0]
+            self.assertEqual(tst[tst.index("--deciding-exclude-source") + 1], "ChestX-Det")
+            self.assertEqual(tst[tst.index("--decision-rule") + 1], "directives/STUDY2_PREREG.md")
+            self.assertEqual(tst[tst.index("--deciding-ids-file") + 1], "directives/study2_deciding_ids.json")
+            self.assertTrue((REPO_ROOT / "directives" / "STUDY2_PREREG.md").is_file())
+            # cleanup removes bulky intermediates only
+            img = Path(env["IMG_DIR"]); img.mkdir(parents=True); (img / "a.png").write_bytes(b"x")
+            tr = Path(env["TRAIN_DIR"]); tr.mkdir(parents=True)
+            for n in ("vision_core.pt", "last_state.pt", "vision_core_last.pt", "go_no_go.json"):
+                (tr / n).write_bytes(b"x")
+            res = self._run_stage("cleanup", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertFalse(img.exists())
+            self.assertEqual(sorted(p.name for p in tr.iterdir()), ["go_no_go.json", "vision_core.pt"])
+            self.assertTrue((cdir / "go_no_go_calibrated.json").exists())
+
+    def test_15_data_stage_fails_closed_without_nih_or_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_py = _make_recording_python(root / "bin", root / "calls.jsonl")
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            env["NIH_DIR"] = str(root / "missing_nih")
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("NIH_DIR does not exist", res.stdout + res.stderr)
+            env = self._base_env(root, fake_py)
+            env["MIN_FREE_GB_DATA"] = "999999"
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("GB free", res.stdout + res.stderr)
+
+    def test_16_run_deadline_bounds_training(self) -> None:
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            now = int(_time.time())
+            env["RUN_DEADLINE_UNIX"] = str(now + 5 * 3600)
+            res = self._run_stage("train", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            tr = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/train_vision_core.py"][0]
+            dl = int(float(tr[tr.index("--deadline-unix") + 1]))
+            self.assertAlmostEqual(dl, now + 4 * 3600, delta=120)  # 60 min reserved for calibrate + cleanup
+            self.assertIn("Run deadline", res.stdout)
+            # Too little time left: refuse without calling Python.
+            call_log.unlink()
+            env["RUN_DEADLINE_UNIX"] = str(now + 3600 + 170 * 60)  # 170 min < MIN_TRAIN_MIN (180)
+            res = self._run_stage("train", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("left for training", res.stdout + res.stderr)
+            self.assertEqual(self._read_recorded_calls(call_log), [])
+            env["RUN_DEADLINE_UNIX"] = "tomorrow"
+            res = self._run_stage("train", env)
+            self.assertNotEqual(res.returncode, 0)
+            # Without a deadline, no flag (manual sessions unchanged).
+            env.pop("RUN_DEADLINE_UNIX")
+            res = self._run_stage("train", env)
+            tr = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/train_vision_core.py"][0]
+            self.assertNotIn("--deadline-unix", tr)
+
+    def test_17_data_stage_fails_if_twin_check_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            stub = f"""#!/usr/bin/env bash
+{shlex.quote(os.sys.executable)} -c 'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\\n")' {shlex.quote(str(call_log))} "$@"
+exit 0
+"""
+            fake_py = _write_executable(root / "bin" / "silent_py.sh", stub)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("NIH twin check did not write", res.stdout + res.stderr)
+            calls = self._read_recorded_calls(call_log)
+            self.assertFalse(any(c and c[0] == "execution/build_rulebook_dataset.py" for c in calls))
+
+    def test_18_deadline_bounds_data_build_and_timeouts_fail(self) -> None:
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            now = int(_time.time())
+            # 11.5 h deadline: build limited to 11.5h - 60 - 180 - 20 min.
+            env["RUN_DEADLINE_UNIX"] = str(now + int(11.5 * 3600))
+            res = self._run_stage("data", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("Data build time limit: 430 min", res.stdout.replace("429 min", "430 min"))
+            # Deadline too close for data + training: refuse before building.
+            shutil.rmtree(env["DATA_DIR"]); call_log.unlink()
+            env["RUN_DEADLINE_UNIX"] = str(now + 4 * 3600)
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("left for the data build", res.stdout + res.stderr)
+            self.assertFalse(any(c and c[0] == "execution/build_rulebook_dataset.py"
+                                 for c in self._read_recorded_calls(call_log)))
+        # A stalled build (timeout) fails clearly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_py = shlex.quote(os.sys.executable)
+            stub = f"""#!/usr/bin/env bash
+if [[ "$1" == "execution/build_rulebook_dataset.py" ]]; then exec {real_py} -c 'import time; time.sleep(30)'; fi
+""" + '''if [[ "${1:-}" == "execution/nih_test_twins.py" ]]; then
+  prev=""; for a in "$@"; do
+    if [[ "$prev" == "--out-report" || "$prev" == "--out-exclusions" ]]; then printf '{"patient_ids": ["p1"]}' > "$a"; fi
+    prev="$a"; done
+fi
+exit 0
+'''
+            fake_py = _write_executable(root / "bin" / "stall_py.sh", stub)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            env["MIN_DATA_MIN"] = "0"
+            env["RUN_DEADLINE_UNIX"] = str(int(_time.time()) + (60 + 180 + 20) * 60 + 3)
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("did not finish within", res.stdout + res.stderr)
+        # Train hard timeout in a deadline run is a failure (no go_no_go.json for calibrate).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slow_py = _write_executable(root / "bin" / "slow.sh",
+                                        "#!/usr/bin/env bash\nexec /usr/bin/env python3 -c 'import time; time.sleep(10)'\n")
+            env = self._base_env(root, slow_py)
+            env["RUN_DEADLINE_UNIX"] = str(int(_time.time()) + 10 * 3600)
+            env["TRAIN_TIME_LIMIT"] = "1s"
+            res = self._run_stage("train", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("stopped by the hard time limit", res.stdout + res.stderr)
+
+    def test_19_data_stage_fails_if_val_twin_check_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            stub = f"""#!/usr/bin/env bash
+{shlex.quote(os.sys.executable)} -c 'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\\n")' {shlex.quote(str(call_log))} "$@"
+""" + '''if [[ "${1:-}" == "execution/nih_test_twins.py" ]]; then
+  prev=""; for a in "$@"; do
+    if [[ "$prev" == "--out-report" || "$prev" == "--out-exclusions" ]]; then printf '{"patient_ids": ["p1"]}' > "$a"; fi
+    prev="$a"; done
+fi
+exit 0
+'''
+            fake_py = _write_executable(root / "bin" / "no_valtwin_py.sh", stub)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            res = self._run_stage("data", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("validation-twin check did not write", res.stdout + res.stderr)
+            calls = self._read_recorded_calls(call_log)
+            self.assertFalse(any(c and c[0] == "-c" and "validate_and_split_inputs" in c[1] for c in calls))
 
 
 if __name__ == "__main__":

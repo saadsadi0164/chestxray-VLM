@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -316,11 +317,31 @@ def validate_locked_test_inputs(
     }
 
 
-def build_preregistration_record(hashes: dict[str, str], study_count: int) -> dict[str, Any]:
+def deciding_study_ids(
+    manifest_studies: Sequence[dict[str, Any]],
+    exclude_sources: Sequence[str] = (),
+) -> list[str]:
+    """Study IDs of the deciding set: every manifest study whose canonical source is not excluded."""
+    excl = {canonical_source(s) for s in exclude_sources}
+    return sorted(str(st["study_id"]) for st in manifest_studies if canonical_source(st.get("source")) not in excl)
+
+
+def build_preregistration_record(
+    hashes: dict[str, str],
+    study_count: int,
+    deciding_exclude_sources: Sequence[str] = (),
+    deciding_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Builds the pre-registration record written before model loading and inference."""
+    ids = sorted(str(x) for x in (deciding_ids or []))
     return {
         "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "study_count": int(study_count),
+        "deciding_set": {
+            "exclude_sources": sorted(canonical_source(s) for s in deciding_exclude_sources),
+            "study_count": len(ids) if deciding_ids is not None else int(study_count),
+            "study_ids_sha256": hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest() if ids else None,
+        },
         "git": _inspect_git_state(_REPO_ROOT),
         "gates": {
             "normal_bias_rate_lt": GATE_NORMAL_BIAS_LT,
@@ -332,7 +353,13 @@ def build_preregistration_record(hashes: dict[str, str], study_count: int) -> di
     }
 
 
-def _exact_macro_sensitivity(summary: dict[str, Any]) -> float:
+# Study 2 (STUDY2_PREREG.md): the deciding macro sensitivity averages only findings with at least this many
+# cases in the deciding set; the all-present-findings macro is reported as non-deciding.
+STUDY2_MIN_CLASS_SUPPORT = 5
+STUDY2_PREREG_FILENAME = "STUDY2_PREREG.md"
+
+
+def _exact_macro_sensitivity(summary: dict[str, Any], min_support: int = 1) -> float:
     per_finding = summary.get("per_finding")
     if isinstance(per_finding, dict) and per_finding:
         sens_vals: list[float] = []
@@ -340,10 +367,15 @@ def _exact_macro_sensitivity(summary: dict[str, Any]) -> float:
             if not isinstance(cls_stats, dict):
                 continue
             sup = int(cls_stats.get("support", 0))
-            if sup > 0:
+            if sup >= max(1, int(min_support)):
                 sens_vals.append(float(cls_stats["tp"]) / float(sup))
         if sens_vals:
             return sum(sens_vals) / float(len(sens_vals))
+        if min_support > 1:
+            # Never raise inside the one-time decision: no qualifying finding means the gate cannot pass.
+            return 0.0
+    if min_support > 1:
+        return 0.0
     return float(summary["macro_sensitivity"])
 
 
@@ -353,15 +385,22 @@ def _exact_rate(summary: dict[str, Any], count_key: str, total_key: str, rate_ke
     return float(summary[rate_key])
 
 
-def evaluate_decision_gates(summary: dict[str, Any], is_backup: bool = False) -> dict[str, Any]:
+def evaluate_decision_gates(
+    summary: dict[str, Any],
+    is_backup: bool = False,
+    macro_min_support: int = 1,
+) -> dict[str, Any]:
     """
     Evaluates the four DECISION_RULE.md gates using exact count ratios for
     normal_bias_rate, false_alarm_rate, and rulebook_compliance, plus unrounded macro_sensitivity.
+    `macro_min_support` > 1 (Study 2) restricts the macro average to findings with that many cases; the
+    all-findings macro is then reported alongside as non-deciding.
     """
     nb_rate = _exact_rate(summary, "normal_bias_count", "abnormal_studies", "normal_bias_rate")
     fa_rate = _exact_rate(summary, "false_alarm_count", "normal_studies", "false_alarm_rate")
     comp_rate = _exact_rate(summary, "rulebook_compliant_count", "total_studies", "rulebook_compliance")
-    macro_sens = _exact_macro_sensitivity(summary)
+    macro_sens = _exact_macro_sensitivity(summary, min_support=macro_min_support)
+    macro_all = _exact_macro_sensitivity(summary)
 
     nb_pass = nb_rate < GATE_NORMAL_BIAS_LT
     sens_pass = macro_sens >= GATE_MACRO_SENSITIVITY_GE
@@ -387,8 +426,11 @@ def evaluate_decision_gates(summary: dict[str, Any], is_backup: bool = False) ->
             "pass": bool(nb_pass),
         },
         "macro_sensitivity": {
-            "rule": f">= {GATE_MACRO_SENSITIVITY_GE}",
+            "rule": f">= {GATE_MACRO_SENSITIVITY_GE}" + (
+                f" (findings with >= {macro_min_support} cases)" if macro_min_support > 1 else ""),
             "value": macro_sens,
+            "min_support": int(macro_min_support),
+            "all_findings_value_non_deciding": macro_all,
             "pass": bool(sens_pass),
         },
         "false_alarm": {
@@ -539,12 +581,16 @@ def compute_paired_macro_sensitivity_bootstrap(
     }
 
 
-def compute_system_diagnostics(rescored_payload: dict[str, Any], is_backup: bool = False) -> dict[str, Any]:
+def compute_system_diagnostics(
+    rescored_payload: dict[str, Any],
+    is_backup: bool = False,
+    macro_min_support: int = 1,
+) -> dict[str, Any]:
     """Computes gates plus non-deciding Wilson CIs, 8-group sensitivity, per-class, and per-source metrics."""
     summary = rescored_payload["summary"]
     records = rescored_payload["records"]
 
-    gates = evaluate_decision_gates(summary, is_backup=is_backup)
+    gates = evaluate_decision_gates(summary, is_backup=is_backup, macro_min_support=macro_min_support)
 
     nb_cnt = int(summary["normal_bias_count"])
     abn_n = int(summary["abnormal_studies"])
@@ -660,16 +706,77 @@ def _safe_secondary(v31_payload: dict[str, Any], backup_payload: dict[str, Any])
         return {"deciding": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def verify_deciding_ids_file(
+    manifest_studies: Sequence[dict[str, Any]],
+    exclude_sources: Sequence[str],
+    ids_file: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """
+    Study 2: the deciding set must equal the pre-registered, committed list. Recomputes it from the verified
+    manifest and compares IDs, count and sha256 with `ids_file`; raises before any model is loaded.
+    """
+    if not ids_file:
+        raise ValueError("Study 2 requires --deciding-ids-file (directives/study2_deciding_ids.json).")
+    p = Path(ids_file)
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing deciding IDs file: {p}")
+    reg = json.loads(p.read_text(encoding="utf-8"))
+    ids = deciding_study_ids(manifest_studies, exclude_sources)
+    digest = hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
+    reg_ids = sorted(str(x) for x in reg.get("study_ids", []))
+    if reg_ids != ids or reg.get("sha256") != digest or int(reg.get("count", -1)) != len(ids):
+        raise ValueError(
+            f"Deciding set mismatch: manifest gives {len(ids)} IDs (sha256 {digest[:12]}...), "
+            f"file has {len(reg_ids)} (sha256 {str(reg.get('sha256'))[:12]}...)."
+        )
+    if sorted(canonical_source(x) for x in reg.get("exclude_sources", [])) != sorted(
+            canonical_source(x) for x in exclude_sources):
+        raise ValueError("Deciding IDs file exclude_sources differ from the run's --deciding-exclude-source.")
+    return {"path": str(p), "file_sha256": sha256_file(p).lower(), "ids_sha256": digest, "count": len(ids)}
+
+
+def _subset_payload(payload: dict[str, Any], keep_ids: set[str]) -> dict[str, Any]:
+    recs = [r for r in payload["records"] if str(r["study_id"]) in keep_ids]
+    return {**payload, "records": recs, "summary": benchmark_baseline.compute_summary(recs)}
+
+
 def evaluate_decision(
     v31_payload: dict[str, Any],
     backup_payload: dict[str, Any],
     hashes: dict[str, str] | None = None,
+    deciding_exclude_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Evaluates DECISION_RULE.md gates, shipment decision, and paired statistical comparisons."""
-    v31_diag = compute_system_diagnostics(v31_payload, is_backup=False)
-    bak_diag = compute_system_diagnostics(backup_payload, is_backup=True)
+    """
+    Evaluates the decision gates, shipment decision, and paired statistical comparisons.
+    With `deciding_exclude_sources` (Study 2: ChestX-Det), gates and the decision use only the remaining
+    studies; the full-set gates are reported as non-deciding.
+    """
+    full_nondeciding = None
+    deciding_ids = None
+    if deciding_exclude_sources:
+        excl = {canonical_source(s) for s in deciding_exclude_sources}
+        deciding_ids = {str(r["study_id"]) for r in backup_payload["records"]
+                        if canonical_source(r.get("source")) not in excl}
+        if not deciding_ids:
+            raise ValueError("Deciding set is empty after excluding sources.")
+        full_nondeciding = {
+            "deciding": False,
+            "v31_gates": evaluate_decision_gates(v31_payload["summary"], is_backup=False),
+            "backup_gates": evaluate_decision_gates(backup_payload["summary"], is_backup=True),
+            "studies": len(backup_payload["records"]),
+        }
+        v31_payload = _subset_payload(v31_payload, deciding_ids)
+        backup_payload = _subset_payload(backup_payload, deciding_ids)
+    min_sup = STUDY2_MIN_CLASS_SUPPORT if deciding_exclude_sources else 1
+    v31_diag = compute_system_diagnostics(v31_payload, is_backup=False, macro_min_support=min_sup)
+    bak_diag = compute_system_diagnostics(backup_payload, is_backup=True, macro_min_support=min_sup)
 
-    decision = decide_shipment(v31_diag["gates"], bak_diag["gates"])
+    if deciding_exclude_sources:
+        # Study 2 (STUDY2_PREREG.md): v3.1 already failed Study 1 and is a reference only; the backup ships
+        # only if it passes all four gates on the deciding set.
+        decision = "SHIP_BACKUP" if bak_diag["gates"]["all_passed"] else "SHIP_NEITHER"
+    else:
+        decision = decide_shipment(v31_diag["gates"], bak_diag["gates"])
 
     v31_by_id = {str(r["study_id"]): r for r in v31_payload["records"]}
     bak_records = backup_payload["records"]
@@ -698,7 +805,13 @@ def evaluate_decision(
 
     return {
         "decision": decision,
-        "decision_rule": "DECISION_RULE.md",
+        "decision_rule": "STUDY2_PREREG.md" if deciding_exclude_sources else "DECISION_RULE.md",
+        "deciding_set": {
+            "exclude_sources": sorted(canonical_source(s) for s in deciding_exclude_sources),
+            "studies": len(backup_payload["records"]),
+            "macro_sensitivity_min_support": min_sup,
+        },
+        "full_set_non_deciding": full_nondeciding,
         "v31": v31_diag,
         "backup": bak_diag,
         "paired_comparison": paired_comparison,
@@ -755,8 +868,13 @@ def format_backup_vs_v31_markdown(
     def _fmt_signed(val: float | None) -> str:
         return f"{val:+.4f}" if val is not None else "N/A"
 
+    ds = decision_payload.get("deciding_set") or {}
     lines = [
         f"## Locked Test Decision: `{decision_payload['decision']}`",
+        "",
+        (f"Deciding set: {ds.get('studies')} studies (excluded sources: {', '.join(ds['exclude_sources'])}; "
+         f"rule: {decision_payload.get('decision_rule')}). The comparison table above covers all studies."
+         if ds.get("exclude_sources") else f"Deciding set: all {ds.get('studies')} studies."),
         "",
         "| Gate | Target | `v31_rescored` | `backup_test` |",
         "|---|---|---:|---:|",
@@ -775,6 +893,19 @@ def format_backup_vs_v31_markdown(
         f"- **Paired Bootstrap Macro-Sens Diff (backup - v3.1, 1000 resamples, seed=42)**: {_fmt_signed(pb['point_difference'])} (95% CI [{_fmt_signed(pb['ci_low'])}, {_fmt_signed(pb['ci_high'])}])",
         "",
     ]
+    full = decision_payload.get("full_set_non_deciding")
+    if full:
+        fv, fb = full["v31_gates"], full["backup_gates"]
+        lines += [
+            f"## Full set ({full['studies']} studies), NOT deciding",
+            "",
+            "| Gate | Target | `v31_rescored` | `backup_test` |",
+            "|---|---|---:|---:|",
+            f"| Normal-Bias Rate | `< 15.0%` | {fv['normal_bias']['value']:.2%} | {fb['normal_bias']['value']:.2%} |",
+            f"| Macro Sensitivity | `>= 60.0%` | {fv['macro_sensitivity']['value']:.2%} | {fb['macro_sensitivity']['value']:.2%} |",
+            f"| False-Alarm Rate | `< 25.0%` | {fv['false_alarm']['value']:.2%} | {fb['false_alarm']['value']:.2%} |",
+            "",
+        ]
     sec = decision_payload.get("secondary_non_chestxdet")
     if sec and "error" not in sec:
         sv, sb = sec["v31"]["gates"], sec["backup"]["gates"]
@@ -803,6 +934,8 @@ def run_backup_test(
     v31_results: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
     device: str | None = "auto",
+    deciding_exclude_sources: Sequence[str] = (),
+    deciding_ids_file: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """
     Runs the one-time locked test evaluation of the calibrated Vision Core backup and compares
@@ -818,6 +951,21 @@ def run_backup_test(
         out_dir=out_dir,
     )
 
+    if Path(decision_rule).name == STUDY2_PREREG_FILENAME and (not deciding_exclude_sources or not deciding_ids_file):
+        raise ValueError(
+            f"--decision-rule {STUDY2_PREREG_FILENAME} requires --deciding-exclude-source and --deciding-ids-file"
+        )
+    deciding_reg = None
+    if deciding_exclude_sources:
+        if Path(decision_rule).name != STUDY2_PREREG_FILENAME:
+            raise ValueError(
+                f"A deciding subset (--deciding-exclude-source) requires --decision-rule {STUDY2_PREREG_FILENAME}, "
+                f"got {decision_rule}"
+            )
+        deciding_reg = verify_deciding_ids_file(
+            validated["manifest_studies"], deciding_exclude_sources, deciding_ids_file
+        )
+
     out_p = validated["out_dir"]
     out_p.mkdir(parents=True, exist_ok=False)
 
@@ -829,7 +977,14 @@ def run_backup_test(
     _write_exclusive_json(out_p / "TEST_RUN_STARTED.json", sentinel_payload)
 
     manifest_studies = validated["manifest_studies"]
-    prereg_payload = build_preregistration_record(validated["hashes"], study_count=len(manifest_studies))
+    prereg_payload = build_preregistration_record(
+        validated["hashes"],
+        study_count=len(manifest_studies),
+        deciding_exclude_sources=deciding_exclude_sources,
+        deciding_ids=deciding_study_ids(manifest_studies, deciding_exclude_sources) if deciding_exclude_sources else None,
+    )
+    if deciding_reg is not None:
+        prereg_payload["deciding_set"]["registered_file"] = deciding_reg
     _write_exclusive_json(out_p / "preregistration.json", prereg_payload)
 
     resolved_device = resolve_device(device)
@@ -884,7 +1039,9 @@ def run_backup_test(
 
     v31_payload = benchmark_baseline.rescore_report_file(validated["v31_results"], out_p / "v31_rescored.json")
 
-    decision_payload = evaluate_decision(v31_payload, backup_payload, hashes=validated["hashes"])
+    decision_payload = evaluate_decision(
+        v31_payload, backup_payload, hashes=validated["hashes"], deciding_exclude_sources=deciding_exclude_sources
+    )
     atomic_write_json(out_p / "decision.json", decision_payload)
 
     md_text = format_backup_vs_v31_markdown(v31_payload, backup_payload, decision_payload)
@@ -911,6 +1068,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--v31-results", required=True, help="Path to v3.1 v3_test.json (read-only)")
     parser.add_argument("--out-dir", required=True, help="New output directory (must not exist)")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Compute device")
+    parser.add_argument("--deciding-ids-file", default=None,
+                        help="Study 2: committed list of deciding study IDs (directives/study2_deciding_ids.json)")
+    parser.add_argument("--deciding-exclude-source", action="append", default=[],
+                        help="Study 2: exclude this source from the deciding set (repeatable), e.g. ChestX-Det")
     return parser.parse_args(argv)
 
 
@@ -930,6 +1091,8 @@ def main(argv: list[str] | None = None) -> int:
             v31_results=args.v31_results,
             out_dir=args.out_dir,
             device=args.device,
+            deciding_exclude_sources=tuple(args.deciding_exclude_source),
+            deciding_ids_file=args.deciding_ids_file,
         )
         LOGGER.info("Locked test run completed: decision=%s out_dir=%s", res["decision"], res["out_dir"])
         return 0

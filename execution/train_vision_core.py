@@ -55,6 +55,10 @@ LOGGER = logging.getLogger(__name__)
 STAGE_A_EPOCHS = 2
 STAGE_B_EPOCHS = 8
 TOTAL_EPOCHS = STAGE_A_EPOCHS + STAGE_B_EPOCHS  # 10
+# Deadline guard (Study 2): Stage B also backpropagates through unfrozen backbone blocks, so its first epoch is
+# estimated conservatively from the last Stage A epoch.
+STAGE_B_FIRST_EPOCH_FACTOR = 2.5
+DEADLINE_SAFETY = 1.15
 STAGE_A_LR = 1e-3
 STAGE_B_BACKBONE_LR = 2e-5
 STAGE_B_HEADS_LR = 3e-4
@@ -783,11 +787,18 @@ def run_training(
     scaler: torch.amp.GradScaler | None = None,
     stop_after_epoch: int | None = None,
     on_batch_loss_override: Callable[[int, int, int, torch.Tensor, dict[str, Any]], torch.Tensor] | None = None,
+    deadline_unix: float | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """
     Main Vision Core training pipeline implementing fail-closed input checks,
     patient val split, Stage A/B training, non-finite/overflow guards, resume,
     dry-run profiling, checkpoints, and `go_no_go.json` reporting.
+
+    `deadline_unix` (Study 2): wall-clock time by which training must be finalized. Before each new epoch the
+    trainer estimates its duration (last epoch x 1.15; x STAGE_B_FIRST_EPOCH_FACTOR when Stage A -> B) and, if
+    it would not finish in time, stops and finalizes on the best completed epoch (recorded in go_no_go.json).
+    Not part of the config signature, so a resumed run may use a new deadline.
     """
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -1020,8 +1031,27 @@ def run_training(
             scheduler.load_state_dict(resumed_stage_b_sched_state)
         active_stage = "B"
 
+    deadline_stop: dict[str, Any] | None = None
+    last_epoch_seconds: float | None = None
     for epoch in range(start_epoch, TOTAL_EPOCHS):
         stage = "A" if epoch < STAGE_A_EPOCHS else "B"
+        if deadline_unix is not None and last_epoch_seconds is not None and best_epoch >= 0:
+            prev_stage = "A" if epoch - 1 < STAGE_A_EPOCHS else "B"
+            factor = STAGE_B_FIRST_EPOCH_FACTOR if (stage == "B" and prev_stage == "A") else 1.0
+            needed = last_epoch_seconds * factor * DEADLINE_SAFETY
+            remaining = float(deadline_unix) - float(clock())
+            if remaining < needed:
+                deadline_stop = {
+                    "stopped_before_epoch": epoch,
+                    "epochs_completed": epoch,
+                    "planned_epochs": TOTAL_EPOCHS,
+                    "estimated_epoch_seconds": round(needed, 1),
+                    "remaining_seconds": round(remaining, 1),
+                }
+                LOGGER.warning("Deadline: stopping before epoch %d (needs ~%.0fs, %.0fs left); finalizing on best "
+                               "epoch %d.", epoch, needed, remaining, best_epoch)
+                break
+        epoch_t0 = time.perf_counter()
 
         # Transition from Stage A -> Stage B starts strictly from end-of-Stage-A weights.
         if stage == "B" and active_stage == "A":
@@ -1147,6 +1177,7 @@ def run_training(
             "split_hashes": split_hashes,
         }
         _atomic_torch_save(last_state_payload, out_dir / "last_state.pt")
+        last_epoch_seconds = time.perf_counter() - epoch_t0
 
         if stop_after_epoch is not None and epoch == int(stop_after_epoch):
             return {
@@ -1179,6 +1210,12 @@ def run_training(
         bootstrap_seed=int(seed),
         n_bootstrap=1000,
     )
+    go_no_go["training_schedule"] = {
+        "planned_epochs": TOTAL_EPOCHS,
+        "epochs_completed": len(epoch_metrics_history),
+        "truncated_by_deadline": deadline_stop is not None,
+        "deadline_stop": deadline_stop,
+    }
     atomic_write_json(out_dir / "go_no_go.json", go_no_go)
 
     return {
@@ -1192,6 +1229,7 @@ def run_training(
         "state_counters": state_counters,
         "epoch_metrics": epoch_metrics_history,
         "go_no_go": go_no_go,
+        "deadline_stop": deadline_stop,
     }
 
 
@@ -1216,6 +1254,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--asl-gamma-neg", type=float, default=None, help="ASL gamma_neg (default 4)")
     parser.add_argument("--selection-metric", default=None, choices=list(SELECTION_METRICS),
                         help="Epoch-selection AUROC: pooled (default) or source_stratified")
+    parser.add_argument("--deadline-unix", type=float, default=None,
+                        help="Finalize on the best completed epoch rather than start an epoch that would end after "
+                             "this Unix time (seconds).")
     return parser.parse_args(argv)
 
 
@@ -1246,6 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
             grad_accum=args.grad_accum,
             num_workers=args.num_workers,
             device=args.device,
+            deadline_unix=args.deadline_unix,
         )
         LOGGER.info("Finished successfully: %s", {k: v for k, v in res.items() if k not in ("epoch_metrics", "go_no_go")})
         return 0

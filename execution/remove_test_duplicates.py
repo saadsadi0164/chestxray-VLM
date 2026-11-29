@@ -47,7 +47,15 @@ def flagged_compare_paths(report: dict[str, Any]) -> set[str]:
     return paths
 
 
-def remove_flagged_rows(report_path: str | Path, data_dir: str | Path) -> dict[str, Any]:
+def remove_flagged_rows(
+    report_path: str | Path,
+    data_dir: str | Path,
+    expand_patient_sources: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """
+    `expand_patient_sources` (Study 2, e.g. ("nih",)): for a flagged image from a source with real patient IDs,
+    every row of that patient is removed too (other radiographs of a test patient are leakage as well).
+    """
     report_p = Path(report_path)
     data_p = Path(data_dir)
     report = json.loads(report_p.read_text(encoding="utf-8"))
@@ -60,14 +68,24 @@ def remove_flagged_rows(report_path: str | Path, data_dir: str | Path) -> dict[s
             raise FileNotFoundError(f"Missing {data_p / name}")
 
     found: set[str] = set()
+    all_rows = {name: _read_jsonl(data_p / name) for name in SPLIT_FILES}
+    expand = tuple(x.lower() for x in expand_patient_sources)
+    drop_patients: set[str] = set()
+    for rows in all_rows.values():
+        for r in rows:
+            src = str(r.get("source", "")).lower()
+            if str(r.get("image_path")) in flagged and any(k in src for k in expand) and r.get("patient_id"):
+                drop_patients.add(str(r["patient_id"]))
     plan: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
     for name in SPLIT_FILES:
-        rows = _read_jsonl(data_p / name)
+        rows = all_rows[name]
         keep = []
         for r in rows:
             img = str(r.get("image_path"))
             if img in flagged:
                 found.add(img)
+            elif str(r.get("patient_id")) in drop_patients:
+                continue
             else:
                 keep.append(r)
         plan[name] = (rows, keep)
@@ -86,6 +104,7 @@ def remove_flagged_rows(report_path: str | Path, data_dir: str | Path) -> dict[s
         "perceptual_match_count": int(report.get("perceptual_match_count", 0)),
         "splits": {},
         "removed_image_paths": sorted(flagged),
+        "removed_whole_patients": sorted(drop_patients),
     }
     for name in SPLIT_FILES:
         rows, keep = plan[name]
@@ -103,9 +122,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--report", required=True, help="test_duplicate_check.json from verify_locked_testset.py")
     ap.add_argument("--data-dir", required=True, help="Folder holding train.jsonl and val.jsonl")
+    ap.add_argument("--expand-patient-source", action="append", default=[],
+                    help="Also remove every row of a flagged patient for this source family (e.g. nih).")
     args = ap.parse_args(argv)
-    summary = remove_flagged_rows(args.report, args.data_dir)
-    print(f"[Dedup] Flagged unique images: {summary['flagged_unique_images']} (all found and removed)")
+    summary = remove_flagged_rows(args.report, args.data_dir, tuple(args.expand_patient_source))
+    print(f"[Dedup] Flagged unique images: {summary['flagged_unique_images']} (all found and removed); "
+          f"whole patients removed: {len(summary['removed_whole_patients'])}")
     for name, st in summary["splits"].items():
         print(f"[Dedup] {name}: {st['rows_before']} -> {st['rows_after']} (removed {st['rows_removed']})")
     return 0

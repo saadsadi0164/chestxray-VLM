@@ -547,6 +547,60 @@ class TestRunBackupTest(unittest.TestCase):
         self.assertEqual(pb1, pb2)
         self.assertAlmostEqual(pb1["point_difference"], 0.5, places=12)
 
+    def test_09_study2_subset_end_to_end_and_guards(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            d = _build_fake_locked_setup(root)
+            ids = ["st_001", "st_003", "st_004"]  # every study except the ChestX-Det one
+            ids_file = root / "study2_deciding_ids.json"
+            ids_file.write_text(json.dumps({
+                "exclude_sources": ["ChestX-Det"], "count": 3, "study_ids": ids,
+                "sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest()}), encoding="utf-8")
+            prereg = root / "STUDY2_PREREG.md"
+            prereg.write_text("# Study 2\n", encoding="utf-8")
+            common = [d["calib_dir"], d["train_dir"], d["reports_dir"], d["hash_file_path"]]
+
+            # Wrong rule file for a deciding subset: refused before any output exists.
+            out_bad = root / "out_bad_rule"
+            with self.assertRaises(ValueError):
+                run_backup_test(*common, d["decision_rule_path"], d["v31_path"], out_bad, device="cpu",
+                                deciding_exclude_sources=("ChestX-Det",), deciding_ids_file=ids_file)
+            self.assertFalse(out_bad.exists())
+            # Tampered IDs file: refused before any output exists.
+            bad_ids = root / "bad_ids.json"
+            bad_ids.write_text(json.dumps({"exclude_sources": ["ChestX-Det"], "count": 2,
+                                           "study_ids": ids[:2], "sha256": "0" * 64}), encoding="utf-8")
+            out_bad2 = root / "out_bad_ids"
+            with self.assertRaises(ValueError):
+                run_backup_test(*common, prereg, d["v31_path"], out_bad2, device="cpu",
+                                deciding_exclude_sources=("ChestX-Det",), deciding_ids_file=bad_ids)
+            self.assertFalse(out_bad2.exists())
+
+            # Study 2 rule without the subset flags: refused (never silently decided on all 300).
+            out_bad3 = root / "out_bad_flags"
+            with self.assertRaises(ValueError):
+                run_backup_test(*common, prereg, d["v31_path"], out_bad3, device="cpu")
+            with self.assertRaises(ValueError):
+                run_backup_test(*common, prereg, d["v31_path"], out_bad3, device="cpu",
+                                deciding_exclude_sources=("ChestX-Det",))
+            self.assertFalse(out_bad3.exists())
+
+            out_dir = root / "out_study2"
+            res = run_backup_test(*common, prereg, d["v31_path"], out_dir, device="cpu",
+                                  deciding_exclude_sources=("ChestX-Det",), deciding_ids_file=ids_file)
+            dec = json.loads((out_dir / "decision.json").read_text(encoding="utf-8"))
+            self.assertEqual(dec["decision_rule"], "STUDY2_PREREG.md")
+            self.assertIn(dec["decision"], ("SHIP_BACKUP", "SHIP_NEITHER"))
+            self.assertEqual(dec["deciding_set"]["studies"], 3)
+            self.assertEqual(dec["deciding_set"]["macro_sensitivity_min_support"], 5)
+            self.assertEqual(dec["full_set_non_deciding"]["studies"], 4)
+            self.assertIn("full_set_non_deciding", dec)
+            pr = json.loads((out_dir / "preregistration.json").read_text(encoding="utf-8"))
+            self.assertEqual(pr["hashes"]["decision_rule_md_sha256"], sha256_file(prereg))
+            self.assertEqual(pr["deciding_set"]["registered_file"]["count"], 3)
+            self.assertIsInstance(res, dict)
+
     def test_08_inputs_byte_identical_after_end_to_end_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

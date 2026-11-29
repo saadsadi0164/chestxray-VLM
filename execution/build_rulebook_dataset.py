@@ -972,6 +972,90 @@ def _apply_chestx_det_mask_fallback_guards(
     return kept
 
 
+CORRUPT_ROW_FAILURES = 3
+
+
+def _resilient_stream(
+    make_ds: Any,
+    max_retries: int = 8,
+    wait_seconds: float = 15.0,
+    max_wait_seconds: float = 300.0,
+    progress_reset_rows: int = 1000,
+    sleep: Any = None,
+):
+    """
+    Yields (index, row) from a streaming dataset, surviving transient failures over a multi-hour stream.
+
+    On any error raised while READING the stream (network, HTTP, fsspec/aiohttp, Arrow decode; errors in the
+    caller's own processing never reach this generator), it waits (exponential backoff, capped) and resumes after
+    the last yielded row: with the dataset's `state_dict()`/`load_state_dict()` when available (resumes inside
+    the right shard without re-reading earlier ones), otherwise with `.skip()`. If CORRUPT_ROW_FAILURES (3) consecutive read failures happen
+    at the same row (failures to open the stream never count), that row is treated as corrupt and passed over
+    with `.skip()` (which does not decode skipped rows), logged; one outage spanning a backoff does not drop a
+    good row. The retry budget is reset once
+    `progress_reset_rows` rows have streamed since the last failure. KeyboardInterrupt/SystemExit are not caught.
+    """
+    import time
+
+    sleep = sleep or time.sleep
+    next_idx = 0  # index of the next row to yield (counts skipped corrupt rows too)
+    state: dict[str, Any] | None = None
+    retries = 0
+    last_fail_idx: int | None = None
+    fails_at_row = 0
+    rows_since_fail = 0
+    use_state = True  # once a skip() path is taken, positions are tracked by index only
+    while True:
+        opening = True
+        try:
+            ds = make_ds()  # opening the stream fetches metadata over the network, so it is retried too
+            resumed = False
+            if use_state and state is not None and hasattr(ds, "load_state_dict"):
+                try:
+                    ds.load_state_dict(state)
+                    resumed = True
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Loader] could not restore stream state ({type(exc).__name__}: {exc}); using skip()",
+                          flush=True)
+            if not resumed and next_idx:
+                ds = ds.skip(next_idx)
+                use_state = False
+                state = None
+            has_state = use_state and hasattr(ds, "state_dict")
+            opening = False
+            for row in ds:
+                if has_state:
+                    state = ds.state_dict()
+                yield next_idx, row
+                next_idx += 1
+                rows_since_fail += 1
+                if retries and rows_since_fail >= progress_reset_rows:
+                    retries = 0
+            return
+        except Exception as exc:  # noqa: BLE001 - see docstring
+            if opening:
+                pass  # failures to open the stream never mark a row as corrupt
+            else:
+                if last_fail_idx == next_idx and rows_since_fail == 0:
+                    fails_at_row += 1
+                else:
+                    last_fail_idx, fails_at_row = next_idx, 1
+                if fails_at_row >= CORRUPT_ROW_FAILURES:
+                    print(f"[Loader] row {next_idx} failed {fails_at_row} times in a row ({type(exc).__name__}: "
+                          f"{exc}); skipping it as corrupt", flush=True)
+                    next_idx += 1
+                    state = None  # force the skip() path past the corrupt row
+                    last_fail_idx, fails_at_row = None, 0
+            rows_since_fail = 0
+            retries += 1
+            if retries > max_retries:
+                raise
+            wait = min(max_wait_seconds, wait_seconds * (2 ** (retries - 1)))
+            print(f"[Loader] stream error at row {next_idx} ({type(exc).__name__}: {exc}); "
+                  f"retry {retries}/{max_retries} in {wait:.0f}s", flush=True)
+            sleep(wait)
+
+
 def load_chexpert_hf(
     max_samples: int | None = None,
     frontal_only: bool = True,
@@ -979,15 +1063,22 @@ def load_chexpert_hf(
     image_size: int = 512,
     streaming: bool = True,
     vision_cache: bool = False,
+    u_ones: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """
     Streams danjacobellis/chexpert with verified HuggingFace ClassLabel mapping:
       0 = unlabeled, 1 = uncertain, 2 = absent, 3 = present (Frontal/Lateral: 0 = Frontal).
+    `u_ones` (Study 2): canonical labels whose "uncertain" is treated as present (the CheXpert paper's
+    U-Ones policy, best for Atelectasis and Edema). Default () keeps the v3.1 behaviour.
     """
     from datasets import load_dataset
 
     print("[Loader] Streaming CheXpert (train, frontal only, verified 1=uncertain/2=absent/3=present)...", flush=True)
-    ds = load_dataset("danjacobellis/chexpert", split="train", streaming=streaming)
+    u_ones_set = set(u_ones)
+    if streaming:
+        stream = _resilient_stream(lambda: load_dataset("danjacobellis/chexpert", split="train", streaming=True))
+    else:
+        stream = enumerate(load_dataset("danjacobellis/chexpert", split="train", streaming=False))
     chex_cols = [
         "Enlarged Cardiomediastinum", "Cardiomegaly", "Lung Opacity", "Lung Lesion",
         "Edema", "Consolidation", "Pneumonia", "Atelectasis", "Pneumothorax",
@@ -997,7 +1088,7 @@ def load_chexpert_hf(
     out_img_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
 
-    for idx, row in enumerate(ds):
+    for idx, row in stream:
         if max_samples and len(records) >= max_samples:
             break
         fl_val = str(row.get("Frontal/Lateral", "")).strip().lower()
@@ -1020,8 +1111,11 @@ def load_chexpert_hf(
                         "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"],
                     })
             elif val == 1 or str(val).strip() == "1":
-                has_uncertain = True
                 canon = canonicalize_label(col)
+                if canon and canon in u_ones_set:
+                    findings.append({"label": canon, "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"]})
+                    continue
+                has_uncertain = True
                 if canon:
                     uncertain_set.add(canon)
 
@@ -1073,7 +1167,10 @@ def load_padchest_gr_hf(
     from datasets import load_dataset
 
     print(f"[Loader] Streaming PadChest-GR ({split}, grouped studies + uniform norm)...", flush=True)
-    ds = load_dataset("JasonZZ0601/PadChest-GR-Xray", split=split, streaming=streaming)
+    if streaming:
+        ds = _resilient_stream(lambda: load_dataset("JasonZZ0601/PadChest-GR-Xray", split=split, streaming=True))
+    else:
+        ds = enumerate(load_dataset("JasonZZ0601/PadChest-GR-Xray", split=split, streaming=False))
     out_img_dir = Path(img_cache_dir) / f"padchest_gr_{split}"
     out_img_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1081,7 +1178,7 @@ def load_padchest_gr_hf(
     scanned_rows = 0
     max_scan_rows = (max_samples * 4) if max_samples else None
 
-    for idx, row in enumerate(ds):
+    for idx, row in ds:
         scanned_rows += 1
         pil_img = row.get("image")
         if pil_img is None:
@@ -1213,12 +1310,15 @@ def load_siim_pneumo_hf(
 
     mode_tag = ", positives only" if positives_only else ""
     print(f"[Loader] Streaming SIIM-Pneumothorax ({split}, uniform norm{mode_tag})...", flush=True)
-    ds = load_dataset("nwirandx/siim-pneumothorax-256-2400", split=split, streaming=streaming)
+    if streaming:
+        ds = _resilient_stream(lambda: load_dataset("nwirandx/siim-pneumothorax-256-2400", split=split, streaming=True))
+    else:
+        ds = enumerate(load_dataset("nwirandx/siim-pneumothorax-256-2400", split=split, streaming=False))
     out_img_dir = Path(img_cache_dir) / f"siim_pneumo_{split}"
     out_img_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
 
-    for idx, row in enumerate(ds):
+    for idx, row in ds:
         if max_samples and len(records) >= max_samples:
             break
         has_pneumo = int(row.get("has_pneumo", 0) or 0) == 1
@@ -1269,6 +1369,193 @@ def load_siim_pneumo_hf(
         if len(records) % 500 == 0:
             print(f"  [SIIM-Pneumothorax-{split}] {len(records)} cached...", flush=True)
     print(f"[Loader] SIIM-Pneumothorax ({split}): loaded {len(records)} studies", flush=True)
+    return records
+
+
+# NIH ChestX-ray14 (official release layout, e.g. the Kaggle dataset "NIH Chest X-rays"):
+# Data_Entry_2017*.csv + train_val_list*.txt + images*/images/*.png (1024 px). Labels are text-mined.
+NIH_LABELS = (
+    "Atelectasis", "Cardiomegaly", "Effusion", "Infiltration", "Mass", "Nodule", "Pneumonia", "Pneumothorax",
+    "Consolidation", "Edema", "Emphysema", "Fibrosis", "Pleural_Thickening", "Hernia",
+)
+# Infiltration is vague and the noisiest NIH label: never supervised from NIH.
+NIH_UNANNOTATED = ("Infiltration",)
+
+
+def find_nih_release(root: str | Path) -> dict[str, Any]:
+    """Locates Data_Entry_2017*.csv, train_val_list*.txt and every *.png under `root`; fails closed."""
+    root_p = Path(root)
+    if not root_p.is_dir():
+        raise FileNotFoundError(f"NIH root not found: {root_p}")
+    csvs = sorted(p for p in root_p.rglob("Data_Entry_2017*.csv") if p.is_file())
+    lists = sorted(p for p in root_p.rglob("train_val_list*.txt") if p.is_file())
+    if len(csvs) != 1:
+        raise FileNotFoundError(f"Expected exactly one Data_Entry_2017*.csv under {root_p}, found {[str(p) for p in csvs]}")
+    if len(lists) != 1:
+        raise FileNotFoundError(f"Expected exactly one train_val_list*.txt under {root_p}, found {[str(p) for p in lists]}")
+    images: dict[str, Path] = {}
+    for p in root_p.rglob("*.png"):
+        if p.name in images:
+            raise ValueError(f"Duplicate NIH image name {p.name}: {images[p.name]} and {p}")
+        images[p.name] = p
+    if not images:
+        raise FileNotFoundError(f"No NIH .png images under {root_p}")
+    return {"csv": csvs[0], "train_val_list": lists[0], "images": images}
+
+
+NIH_INFILTRATION_CONFUSABLE = ("Consolidation", "Pneumonia", "Edema")
+
+
+def select_nih_rows(
+    rows: list[dict[str, str]],
+    train_val: set[str],
+    available: set[str],
+    max_samples: int,
+    seed: int = 42,
+    class_quota: int = 2000,
+    normal_quota: int = 6000,
+    max_per_patient: int = 3,
+) -> list[dict[str, Any]]:
+    """
+    Deterministic NIH sampler over official train_val images (Study 2):
+      1. Abnormal images, rarest class first: for each supervised class in ascending train_val frequency,
+         take shuffled images carrying it until that class reaches `class_quota` (images count for every
+         class they carry); at most `max_per_patient` images per patient.
+      2. Normals: only patients whose every train_val image is No Finding, one image per patient, with the
+         AP/PA mix matched to the selected abnormal images; up to `normal_quota`.
+      Total capped at `max_samples` (abnormal first). Infiltration-only images and rows with unknown or
+      contradictory labels are skipped.
+    """
+    known = set(NIH_LABELS) | {"No Finding"}
+    cands = []
+    patient_all_normal: dict[str, bool] = {}
+    for r in rows:
+        name = str(r.get("Image Index") or "").strip()
+        if not name or name not in train_val or name not in available:
+            continue
+        labels = [x.strip() for x in str(r.get("Finding Labels") or "").split("|") if x.strip()]
+        if not labels or any(x not in known for x in labels):
+            continue
+        if "No Finding" in labels and len(labels) > 1:
+            continue
+        pid = str(r.get("Patient ID") or "").strip()
+        if not pid:
+            continue
+        normal = labels == ["No Finding"]
+        patient_all_normal[pid] = patient_all_normal.get(pid, True) and normal
+        supervised = sorted({x for x in labels if x not in NIH_UNANNOTATED and x != "No Finding"})
+        if not normal and not supervised:
+            continue  # Infiltration-only
+        cands.append({"name": name, "patient": pid, "normal": normal,
+                      "findings": [canonicalize_label(x) for x in supervised],
+                      "infiltration": "Infiltration" in labels,
+                      "view": str(r.get("View Position") or "").strip().upper()})
+    cands.sort(key=lambda c: c["name"])
+    random.Random(seed).shuffle(cands)
+
+    abnormal = [c for c in cands if not c["normal"]]
+    freq = Counter(f for c in abnormal for f in c["findings"])
+    per_class: Counter = Counter()
+    per_patient: Counter = Counter()
+    taken: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for cls in sorted(freq, key=lambda k: (freq[k], k)):
+        for c in abnormal:
+            if len(out) >= max_samples or per_class[cls] >= class_quota:
+                break
+            if cls not in c["findings"] or c["name"] in taken or per_patient[c["patient"]] >= max_per_patient:
+                continue
+            out.append(c)
+            taken.add(c["name"])
+            per_patient[c["patient"]] += 1
+            for f in c["findings"]:
+                per_class[f] += 1
+
+    room = max(0, min(normal_quota, max_samples - len(out)))
+    if room:
+        n_ab = max(1, len(out))
+        ap_share = sum(1 for c in out if c["view"] == "AP") / n_ab
+        want_ap = int(round(room * ap_share))
+        want = {"AP": want_ap, "PA": room - want_ap}
+        got = Counter()
+        seen_patients: set[str] = set()
+        for c in cands:
+            if not c["normal"] or not patient_all_normal.get(c["patient"], False):
+                continue
+            if c["patient"] in seen_patients:
+                continue
+            v = "AP" if c["view"] == "AP" else "PA"
+            if got[v] >= want[v]:
+                continue
+            out.append(c)
+            seen_patients.add(c["patient"])
+            got[v] += 1
+            if sum(got.values()) >= room:
+                break
+    return out
+
+
+def load_nih_cxr14_local(
+    root: str | Path,
+    max_samples: int = 20000,
+    img_cache_dir: str = "./.tmp/training_images",
+    image_size: int = 512,
+    vision_cache: bool = False,
+    seed: int = 42,
+    class_quota: int = 2000,
+    normal_quota: int = 6000,
+    max_per_patient: int = 3,
+    exclude_patient_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Loads a class-balanced, patient-capped NIH ChestX-ray14 train_val subset from a local release.
+    `exclude_patient_ids` (IDs as `nih_<Patient ID>`) are removed BEFORE sampling, so quotas fill from others.
+    """
+    import csv
+    from PIL import Image
+
+    rel = find_nih_release(root)
+    with open(rel["csv"], newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if exclude_patient_ids:
+        n_before = len(rows)
+        rows = [r for r in rows if f"nih_{str(r.get('Patient ID', '')).strip()}" not in exclude_patient_ids]
+        print(f"[Loader] NIH ChestX-ray14: removed {n_before - len(rows)} entries of excluded patients before sampling.",
+              flush=True)
+    train_val = {ln.strip() for ln in Path(rel["train_val_list"]).read_text(encoding="utf-8").splitlines() if ln.strip()}
+    picked = select_nih_rows(rows, train_val, set(rel["images"]), max_samples=max_samples, seed=seed,
+                             class_quota=class_quota, normal_quota=normal_quota, max_per_patient=max_per_patient)
+    print(f"[Loader] NIH ChestX-ray14: {len(rows)} entries, {len(train_val)} official train_val, "
+          f"{len(rel['images'])} images found; selected {len(picked)} (quota {class_quota}/class, "
+          f"{normal_quota} normals, <= {max_per_patient}/patient).", flush=True)
+    out_img_dir = Path(img_cache_dir) / "nih_cxr14"
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    for i, c in enumerate(picked):
+        with Image.open(rel["images"][c["name"]]) as im:
+            im.load()
+            if im.mode not in ("L", "I", "I;16"):
+                im = im.convert("L")
+            img_file = _save_resized_image(im, out_img_dir / f"nih_{Path(c['name']).stem}.jpg", image_size,
+                                           vision_cache=vision_cache)
+        records.append({
+            "source": "NIH-CXR14",
+            "patient_id": f"nih_{c['patient']}",
+            "group_id": f"nih_{c['patient']}",
+            "image_path": img_file,
+            "findings": [{"label": f, "zone": PATHOLOGY_ONTOLOGY[f]["default_zone"]} for f in c["findings"]],
+            "unannotated_labels": list(NIH_UNANNOTATED),
+            # On images that also carry Infiltration, NIH uses these labels interchangeably with it, so their
+            # negatives there are unreliable (positives are kept).
+            "uncertain_labels": ([x for x in NIH_INFILTRATION_CONFUSABLE if x not in c["findings"]]
+                                 if c["infiltration"] else []),
+            "nih_view": c["view"],
+        })
+        if (i + 1) % 2000 == 0:
+            print(f"  [NIH-CXR14] {i + 1} cached...", flush=True)
+    counts = Counter(f["label"] for r in records for f in r["findings"])
+    print(f"[Loader] NIH ChestX-ray14: loaded {len(records)} studies "
+          f"({sum(1 for r in records if not r['findings'])} No Finding); per class {dict(sorted(counts.items()))}", flush=True)
     return records
 
 
@@ -1433,12 +1720,25 @@ def assert_zero_patient_leakage(
             )
 
 
+def _source_family(source: Any) -> str:
+    s = str(source or "").lower()
+    for key in ("padchest", "chexpert", "siim", "nih", "chestx-det", "chestx_det", "vindr"):
+        if key in s:
+            return key.replace("_", "-")
+    return "other"
+
+
 def split_records_by_group(
     records: list[dict[str, Any]],
     val_ratio: float = 0.10,
     seed: int = 42,
+    source_val_ratio: dict[str, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Splits studies strictly by patient/group ID BEFORE oversampling so zero patients leak into val."""
+    """
+    Splits studies strictly by patient/group ID BEFORE oversampling so zero patients leak into val.
+    `source_val_ratio` (Study 2, e.g. {"padchest": 0.25}): per source family ratio; groups of each family are
+    then split separately (other families use `val_ratio`). Default None keeps the v3.1 single global split.
+    """
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for idx, rec in enumerate(records):
         gid = _record_patient_key(rec, idx)
@@ -1451,8 +1751,23 @@ def split_records_by_group(
     if len(group_ids) <= 1:
         return list(records), list(records)
 
-    val_n_groups = max(1, int(round(len(group_ids) * val_ratio)))
-    val_gids = set(group_ids[:val_n_groups])
+    if source_val_ratio:
+        fam_of = {gid: _source_family(grouped[gid][0].get("source")) for gid in group_ids}
+        mixed = [gid for gid in group_ids if len({_source_family(r.get("source")) for r in grouped[gid]}) > 1]
+        if mixed:
+            raise ValueError(f"Patient groups span several sources, cannot split per source: {mixed[:3]}")
+        val_gids = set()
+        for fam in sorted(set(fam_of.values())):
+            fam_ids = [gid for gid in group_ids if fam_of[gid] == fam]
+            ratio = float(source_val_ratio.get(fam, val_ratio))
+            if not 0.0 <= ratio < 1.0:
+                raise ValueError(f"source val ratio for {fam} must be in [0, 1), got {ratio}")
+            if ratio == 0.0 or not fam_ids:
+                continue  # e.g. NIH in Study 2: training only
+            val_gids.update(fam_ids[: max(1, int(round(len(fam_ids) * ratio)))])
+    else:
+        val_n_groups = max(1, int(round(len(group_ids) * val_ratio)))
+        val_gids = set(group_ids[:val_n_groups])
 
     train_recs: list[dict[str, Any]] = []
     val_recs: list[dict[str, Any]] = []
@@ -1961,6 +2276,15 @@ def main() -> None:
     parser.add_argument("--min-class-count", type=int, default=400, help="Oversample target per etiology.")
     parser.add_argument("--strict-min-class", action=argparse.BooleanOptionalAction, default=True, help="Fail loudly if any loaded priority class < min_class_count.")
     parser.add_argument("--val-ratio", type=float, default=0.10, help="Validation split fraction (leak-free).")
+    parser.add_argument("--nih-root", default=None,
+                        help="Study 2: root of a local NIH ChestX-ray14 release (Data_Entry_2017*.csv, train_val_list*.txt, PNGs).")
+    parser.add_argument("--max-nih", type=int, default=20000, help="Study 2: max NIH ChestX-ray14 studies.")
+    parser.add_argument("--source-val-ratio", action="append", default=[],
+                        help="Study 2: per-source validation ratio, e.g. padchest=0.25 (repeatable).")
+    parser.add_argument("--chexpert-u-ones", default="",
+                        help="Study 2: comma-separated canonical labels whose CheXpert 'uncertain' counts as present.")
+    parser.add_argument("--max-chexpert", type=int, default=None,
+                        help="Study 2: CheXpert cap (default: --max-per-source).")
     parser.add_argument("--siim-train-negatives", action="store_true",
                         help="Backup only: also load SIIM has_pneumo=0 images and add them to TRAIN only "
                              "(capped at the number of SIIM positives); they supervise Pneumothorax=0 only.")
@@ -2012,7 +2336,8 @@ def main() -> None:
             ))
         if args.chexpert_hf:
             records.extend(load_chexpert_hf(
-                max_samples=args.max_per_source,
+                u_ones=tuple(x.strip() for x in (args.chexpert_u_ones or "").split(",") if x.strip()),
+                max_samples=args.max_chexpert if args.max_chexpert is not None else args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
                 vision_cache=args.vision_cache,
@@ -2032,6 +2357,16 @@ def main() -> None:
                 split="train",
                 positives_only=not args.siim_train_negatives,
                 vision_cache=args.vision_cache,
+            ))
+        if args.nih_root:
+            records.extend(load_nih_cxr14_local(
+                args.nih_root,
+                max_samples=args.max_nih,
+                img_cache_dir=args.img_cache_dir,
+                image_size=args.image_size,
+                vision_cache=args.vision_cache,
+                seed=args.seed,
+                exclude_patient_ids=load_excluded_patient_ids(args.exclude_patients_json),
             ))
         if args.vindr_csv and args.vindr_images:
             records.extend(load_vindr_csv(args.vindr_csv, args.vindr_images, max_samples=args.max_per_source))
@@ -2056,7 +2391,13 @@ def main() -> None:
         train_recs = records
         val_recs = records[:2]
     else:
-        train_recs, val_recs = split_records_by_group(records, val_ratio=args.val_ratio, seed=args.seed)
+        src_ratios = {}
+        for item in (args.source_val_ratio or []):
+            fam, _, val = item.partition("=")
+            src_ratios[fam.strip().lower()] = float(val)
+        train_recs, val_recs = split_records_by_group(
+            records, val_ratio=args.val_ratio, seed=args.seed, source_val_ratio=src_ratios or None
+        )
         assert_zero_patient_leakage(train_recs, val_recs, excluded_ids=excluded_ids)
         raw_train_counts = Counter(f["label"] for r in train_recs for f in {x["label"]: x for x in r["findings"]}.values())
         train_recs = balance_records_against_normal_bias(

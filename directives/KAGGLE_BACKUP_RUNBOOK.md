@@ -8,17 +8,19 @@ This guide walks through training, validating, and (only if validation passes) t
 
 ---
 
-## Recommended Path (Amendment 01): One Background Run, Two Cells
+## Recommended Path (Study 2, `STUDY2_PREREG.md`): One Background Run, Two Cells
 
 Use this instead of the live-session steps below. It runs on Kaggle's machine, so you can close the tab.
-Inputs: `chestxray-locked-testset` and `chestxray-v31-outputs` datasets, GPU T4, Internet ON, `HF_TOKEN` secret.
-Replace `<COMMIT>` with the full commit hash Claude gives you. Adjust the two `/kaggle/input/...` paths if
-`!find /kaggle/input -maxdepth 3` shows them elsewhere.
+Inputs: `chestxray-locked-testset`, `chestxray-v31-outputs`, and the public Kaggle dataset **NIH Chest X-rays**
+(`nih-chest-xrays/data`, found with "+ Add Input" -> search "NIH Chest X-rays"). GPU T4, Internet ON,
+`HF_TOKEN` secret. Replace `<COMMIT>` with the full commit hash Claude gives you. Adjust the two
+`/kaggle/input/...` paths if `!find /kaggle/input -maxdepth 3` shows them elsewhere. The NIH folder is found
+automatically (the run stops with a clear message if it is missing).
 
-Cell A (setup):
+Cell A (setup; also sets the run deadline 11.5 h from now, so training leaves time for calibration):
 
 ```python
-import os, pathlib, shutil, subprocess
+import os, pathlib, shutil, subprocess, time
 os.chdir("/kaggle/working")
 subprocess.run(["pip", "install", "-q", "torchxrayvision", "pydicom", "peft"], check=True)
 SHA = "<COMMIT>"
@@ -35,27 +37,32 @@ os.environ.update({
     "HF_TOKEN": tok, "HUGGINGFACE_HUB_TOKEN": tok,
     "LOCKED_DIR": "/kaggle/input/datasets/saadsadi/chestxray-locked-testset",
     "V31_JSON": "/kaggle/input/datasets/saadsadi/chestxray-v31-outputs/v3_test.json",
+    "RUN_DEADLINE_UNIX": str(int(time.time() + 11.5 * 3600)),
 })
 print("Code at", SHA)
 ```
 
-Cell B (stages in order; stops at the first failure; never runs the test):
+Cell B (stages in order; stops at the first failure; never runs the test). Bulky files are removed only once
+calibration has produced a result, so an interrupted training keeps what it needs to resume:
 
 ```bash
 %%bash
-set -euo pipefail
 cd /kaggle/working/code
+rc=0
 for s in check data train calibrate; do
   echo "########## STAGE=$s  $(date -u)"
-  STAGE=$s bash scripts/run_kaggle_backup.sh
+  if ! STAGE=$s bash scripts/run_kaggle_backup.sh; then rc=1; echo "########## STAGE=$s FAILED"; break; fi
 done
-echo "########## ALL DONE (test NOT run)  $(date -u)"
+if [[ -f /kaggle/working/vision_calib/go_no_go_calibrated.json ]]; then
+  STAGE=cleanup bash scripts/run_kaggle_backup.sh
+fi
+echo "########## END (exit status $rc; test NOT run)  $(date -u)"
 ```
 
 Then **Save Version -> Save & Run All (Commit) -> Save**, stop any live session, close the tab. When the version
 is complete, send Claude the log from `STAGE=calibrate` onwards, plus `vision_calib/go_no_go_calibrated.json`
 and `vision_calib/calibration_report.json` from the version's Output. The one-time test runs only after
-Claude reviews a `PASS_VALIDATION`.
+Claude reviews a `PASS_VALIDATION`; it is decided on the 175 non-ChestX-Det studies (`STUDY2_PREREG.md`).
 
 ---
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from execution.vision_data import canonical_source
 from PIL import Image
 import torch
 from transformers import Dinov2Config, Dinov2Model
@@ -1131,6 +1132,48 @@ class TestAmendment01OperatingRule(unittest.TestCase):
         self.assertFalse(res["feasible"])
         fa = [e["cross_fitted_false_alarm_rate"] for e in res["grid"]]
         self.assertGreaterEqual(min(fa), 0.4)
+
+    def test_per_source_fa_limit_blocks_a_source_with_high_false_alarms(self):
+        """Pooled FA can look fine while one source's normals alarm often; the per-source limit must catch it."""
+        studies, probs = _synthetic_studies(160, 200, 6.0, seed=21)
+        rng = np.random.default_rng(3)
+        for i, st in enumerate(studies):
+            st["source"] = "CheXpert" if i % 2 else "PadChest-GR"
+        # Make 40% of PadChest normals look abnormal on class 3 (logit +6).
+        pad_norm = [i for i, st in enumerate(studies) if st["gt_is_normal"] and st["source"] == "PadChest-GR"]
+        for i in pad_norm[: int(0.4 * len(pad_norm))]:
+            lg = np.log(probs[i] / (1 - probs[i]))
+            lg[3] += 6.0
+            probs[i] = 1 / (1 + np.exp(-lg))
+        pooled = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=200)
+        per_src = select_operating_point_crossfit(studies, probs, seed=42, n_resamples=200,
+                                                  per_source_fa_sources=("CheXpert", "PadChest-GR"))
+        for e in per_src["grid"]:
+            if e["feasible"]:
+                self.assertLessEqual(e["per_source_false_alarm"]["PadChest-GR"]["false_alarm_rate"], 0.18)
+        if pooled["feasible"] and per_src["feasible"]:
+            self.assertGreaterEqual(per_src["chosen_t"], pooled["chosen_t"])
+        any_blocked = any(
+            (not e2["feasible"]) and e1["feasible"] for e1, e2 in zip(pooled["grid"], per_src["grid"])
+        )
+        self.assertTrue(any_blocked)
+
+    def test_e2e_operating_sources_cli(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            d = _build_fake_trainer_dir(root, val_select_auroc=0.92, make_separable=True)
+            recs = [json.loads(l) for l in Path(d["train_dir"], "val_calib.jsonl").read_text().splitlines() if l.strip()]
+            srcs = sorted({canonical_source(r["source"]) for r in recs})
+            out_dir = root / "out_ops"
+            with patch.object(socket.socket, "connect", side_effect=RuntimeError("Network blocked")):
+                rc = calibrate_main(["--train-output-dir", str(d["train_dir"]), "--out-dir", str(out_dir),
+                                     "--seed", "42", "--device", "cpu", "--operating-source", srcs[0],
+                                     "--per-source-fa", srcs[0]])
+            gng = json.loads((out_dir / "go_no_go_calibrated.json").read_text())
+            self.assertIn(rc, (0, 1))
+            self.assertEqual(gng["operating_sources"], [srcs[0]])
+            self.assertEqual(gng["per_source_fa_sources"], [srcs[0]])
+            self.assertEqual(sorted(gng["source_auroc_diagnostics"]["sources"]), srcs)  # diagnostics use all
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

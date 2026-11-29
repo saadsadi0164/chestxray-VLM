@@ -954,8 +954,12 @@ def select_operating_point_crossfit(
     seed: int = 42,
     t_grid: Sequence[float] | np.ndarray | None = None,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
+    per_source_fa_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
     """
+    `per_source_fa_sources` (Study 2): each listed source must also meet the false-alarm limit on its own
+    out-of-fold normals (in addition to the pooled limits).
+
     Amendment 01 operating-point selection. Patients are split into folds A/B (`calib-fold-v1:` parity).
     For every t: max-z thresholds fitted on A's normals score B, and fitted on B's normals score A; the
     pooled out-of-fold (OOF) reports give false alarm, normal bias, macro sensitivity and the
@@ -1015,6 +1019,15 @@ def select_operating_point_crossfit(
         fa = (int(clinical["false_alarm_count"]) / norm_n) if norm_n > 0 else None
         nb = (int(clinical["normal_bias_count"]) / abn_n) if abn_n > 0 else None
         reasons = _feasibility_reasons(fa, nb, boot["false_alarm_upper_bound"], boot["normal_bias_upper_bound"])
+        per_src_fa: dict[str, Any] = {}
+        for src in per_source_fa_sources:
+            src_c = canonical_source(src)
+            norm_recs = [r for r, st in zip(oof_scored, studies)
+                         if st["gt_is_normal"] and canonical_source(st["source"]) == src_c]
+            rate = (sum(1 for r in norm_recs if r["false_alarm"]) / len(norm_recs)) if norm_recs else None
+            per_src_fa[src_c] = {"normal_studies": len(norm_recs), "false_alarm_rate": rate}
+            if rate is None or rate > MAX_FALSE_ALARM_RATE:
+                reasons.append(f"cross_fitted_false_alarm_rate[{src_c}] {rate} > {MAX_FALSE_ALARM_RATE:.2f}")
         grid_entries.append({
             "t": t_val,
             "cross_fitted_false_alarm_rate": fa,
@@ -1028,6 +1041,7 @@ def select_operating_point_crossfit(
             "cross_fitted_macro_sensitivity": float(clinical["macro_sensitivity"]),
             "cross_fitted_eight_group_macro_sensitivity": eight["macro_sensitivity"],
             "rulebook_compliance": float(clinical["rulebook_compliance"]),
+            "per_source_false_alarm": per_src_fa,
             "feasible": not reasons,
             "infeasibility_reasons": reasons,
         })
@@ -1459,8 +1473,14 @@ def run_calibration(
     seed: int = 42,
     device: str | torch.device | None = "auto",
     n_resamples: int = BOOTSTRAP_RESAMPLES,
+    operating_sources: Sequence[str] = (),
+    per_source_fa_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
     """
+    `operating_sources` (Study 2): the operating point, thresholds, false-alarm / normal-bias checks and the
+    sensitivity gate use only val_calib studies from these sources (those present in the deciding test);
+    AUROC gates and diagnostics still use all of val_calib. Default () = all sources (Amendment 01).
+
     Runs end-to-end Task 05 calibration and validation gating on `val_calib`.
     Returns result dict with exit_code (`0` on OK / gate FAIL with feasible q; `1` on
     NO_FEASIBLE_OPERATING_POINT).
@@ -1484,6 +1504,14 @@ def run_calibration(
     val_calib_eval = evaluate_val_select(
         val_calib_records, raw_logits, selection_metric=validated["selection_metric"]
     )
+    all_studies, all_probs = val_calib_studies, probs_matrix
+    op_set = {canonical_source(x) for x in operating_sources}
+    if op_set:
+        keep = [i for i, st in enumerate(val_calib_studies) if canonical_source(st["source"]) in op_set]
+        if not keep:
+            raise CalibrationInputError(f"No val_calib studies from operating sources {sorted(op_set)}")
+        val_calib_studies = [val_calib_studies[i] for i in keep]
+        probs_matrix = probs_matrix[keep]
     t_grid = build_t_grid()
     op_res = select_operating_point_crossfit(
         val_calib_studies,
@@ -1491,6 +1519,7 @@ def run_calibration(
         seed=int(seed),
         t_grid=t_grid,
         n_resamples=int(n_resamples),
+        per_source_fa_sources=tuple(per_source_fa_sources),
     )
     cross_fit_res = {
         "available": bool(op_res["feasible"]),
@@ -1563,7 +1592,9 @@ def run_calibration(
         n_resamples=int(n_resamples),
     )
     go_no_go_calibrated["auroc_gate"]["selection_metric"] = validated["selection_metric"]
-    go_no_go_calibrated["source_auroc_diagnostics"] = build_source_auroc_diagnostics(val_calib_studies, probs_matrix)
+    go_no_go_calibrated["source_auroc_diagnostics"] = build_source_auroc_diagnostics(all_studies, all_probs)
+    go_no_go_calibrated["operating_sources"] = sorted(op_set) if op_set else "all"
+    go_no_go_calibrated["per_source_fa_sources"] = sorted(canonical_source(x) for x in per_source_fa_sources)
     atomic_write_json(out_p / "go_no_go_calibrated.json", go_no_go_calibrated)
 
     calibration_report = {
@@ -1614,6 +1645,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True, help="New or empty output directory")
     parser.add_argument("--seed", type=int, default=42, help="Bootstrap random seed (default: 42)")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Compute device")
+    parser.add_argument("--operating-source", action="append", default=[],
+                        help="Study 2: choose the operating point on these val_calib sources only (repeatable).")
+    parser.add_argument("--per-source-fa", action="append", default=[],
+                        help="Study 2: each of these sources must meet the false-alarm limit on its own (repeatable).")
     return parser.parse_args(argv)
 
 
@@ -1629,6 +1664,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             seed=args.seed,
             device=args.device,
+            operating_sources=tuple(args.operating_source),
+            per_source_fa_sources=tuple(args.per_source_fa),
         )
         return int(res["exit_code"])
     except Exception as exc:

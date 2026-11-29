@@ -22,17 +22,33 @@ STAGE="${STAGE:-}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# Backup training schedule (Amendment 01): Stage A 4 epochs, Stage B 4 epochs at backbone LR 1e-5,
+# Hugging Face streaming over several hours: longer timeouts (the CheXpert loader also retries and resumes).
+export HF_HUB_DOWNLOAD_TIMEOUT="${HF_HUB_DOWNLOAD_TIMEOUT:-60}"
+export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-60}"
+
+# Study 2 (directives/STUDY2_PREREG.md). NIH ChestX-ray14 official release attached as a Kaggle input;
+# auto-detected below unless NIH_DIR is set.
+NIH_DIR="${NIH_DIR:-}"
+MIN_FREE_GB_DATA="${MIN_FREE_GB_DATA:-16}"
+# Run deadline (Unix seconds) for one background run of every stage; see stage_train.
+RUN_DEADLINE_UNIX="${RUN_DEADLINE_UNIX:-}"
+POST_TRAIN_RESERVE_MIN="${POST_TRAIN_RESERVE_MIN:-60}"
+TRAIN_FINALIZE_SLACK_MIN="${TRAIN_FINALIZE_SLACK_MIN:-15}"
+# Training must have at least this long, or it does not start (and the data build is cut off to leave it).
+MIN_TRAIN_MIN="${MIN_TRAIN_MIN:-180}"
+MIN_DATA_MIN="${MIN_DATA_MIN:-30}"
+
+# Backup training schedule (Study 2): Stage A 3 epochs, Stage B 4 epochs at backbone LR 1e-5,
 # ASL gamma_neg 2, epoch selection on source-stratified AUROC. Used by both smoke and train.
 BACKUP_TRAIN_ARGS=(
-  --stage-a-epochs 4
+  --stage-a-epochs 3
   --stage-b-epochs 4
   --stage-b-backbone-lr 1e-5
   --asl-gamma-neg 2
   --selection-metric source_stratified
 )
 
-VALID_STAGES="check data preflight smoke train calibrate test restore"
+VALID_STAGES="check data preflight smoke train calibrate cleanup test restore"
 RESOLVED_LOCKED_DIR=""
 RESOLVED_V31_JSON=""
 
@@ -49,6 +65,37 @@ is_valid_stage() {
     fi
   done
   return 1
+}
+
+resolve_nih_dir() {
+  if [[ -n "${NIH_DIR}" ]]; then
+    if [[ ! -d "${NIH_DIR}" ]]; then
+      echo "ERROR: NIH_DIR does not exist: ${NIH_DIR}" >&2
+      return 1
+    fi
+    return 0
+  fi
+  local matches=()
+  local f=""
+  while IFS= read -r f; do
+    matches+=("$(dirname "${f}")")
+  done < <(find /kaggle/input -maxdepth 6 -name 'Data_Entry_2017*.csv' 2>/dev/null | sort)
+  if [[ "${#matches[@]}" -ne 1 ]]; then
+    echo "ERROR: expected exactly one NIH ChestX-ray14 release (Data_Entry_2017*.csv) under /kaggle/input, found ${#matches[@]}." >&2
+    echo "       Add the Kaggle dataset 'NIH Chest X-rays' as an input, or set NIH_DIR." >&2
+    return 1
+  fi
+  NIH_DIR="${matches[0]}"
+}
+
+check_free_disk_gb() {
+  local need="$1"
+  local avail_kb=""
+  avail_kb="$(df -Pk "${WORK}" | awk 'NR==2 {print $4}')"
+  if [[ -z "${avail_kb}" ]] || (( avail_kb / 1048576 < need )); then
+    echo "ERROR: need at least ${need} GB free in ${WORK} (have $(( ${avail_kb:-0} / 1048576 )) GB)." >&2
+    return 1
+  fi
 }
 
 resolve_locked_dir() {
@@ -296,14 +343,56 @@ stage_data() {
 
   resolve_locked_dir
 
+  mkdir -p "${WORK}"
+  check_free_disk_gb "${MIN_FREE_GB_DATA}"
+  resolve_nih_dir
+  echo "NIH ChestX-ray14 release: ${NIH_DIR}"
+
+  # Study 2: NIH patients with a (near-)twin of any locked-test image are excluded up front (whole patient).
+  # The result is derived and deterministic, so a leftover from an interrupted attempt is recomputed.
+  local excl_dir="${WORK}/study2_exclusions"
+  rm -rf -- "${excl_dir}"
+  mkdir -p "${excl_dir}"
+  "${PYTHON_BIN}" execution/nih_test_twins.py \
+    --nih-root "${NIH_DIR}" \
+    --manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl" \
+    --images-dir "${RESOLVED_LOCKED_DIR}/test_images" \
+    --heldout-patient-ids "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --out-report "${excl_dir}/nih_test_twins.json" \
+    --out-exclusions "${excl_dir}/train_exclusion_patient_ids.json"
+  local f=""
+  for f in nih_test_twins.json train_exclusion_patient_ids.json; do
+    if [[ ! -s "${excl_dir}/${f}" ]]; then
+      echo "ERROR: the NIH twin check did not write ${excl_dir}/${f}" >&2
+      return 1
+    fi
+  done
+
+  # With a run deadline, the build (hours of HF streaming) is bounded so training keeps MIN_TRAIN_MIN; a stalled
+  # stream then fails clearly instead of silently eating the whole session.
+  local build_limit="24h"
+  if [[ -n "${RUN_DEADLINE_UNIX:-}" ]]; then
+    if [[ ! "${RUN_DEADLINE_UNIX}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      echo "ERROR: RUN_DEADLINE_UNIX must be a Unix time in seconds, got '${RUN_DEADLINE_UNIX}'." >&2
+      return 1
+    fi
+    local data_secs=$(( ${RUN_DEADLINE_UNIX%.*} - $(date +%s) - (POST_TRAIN_RESERVE_MIN + MIN_TRAIN_MIN + 20) * 60 ))
+    if (( data_secs < MIN_DATA_MIN * 60 || data_secs < 1 )); then
+      echo "ERROR: only $(( data_secs / 60 )) min left for the data build before the run deadline." >&2
+      return 1
+    fi
+    build_limit="${data_secs}s"
+    echo "Data build time limit: $(( data_secs / 60 )) min (leaves >= ${MIN_TRAIN_MIN} min for training)."
+  fi
+
   # Amendment 01: ChestX-Det is NOT used (its HF label masks are not aligned with its images).
-  "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
+  local build_rc=0
+  run_with_timeout "${build_limit}" "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
     --padchest-gr \
     --chexpert-hf \
     --siim-pneumo \
     --max-per-source 3500 \
-    --max-padchest 1500 \
-    --exclude-patients-json "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --exclude-patients-json "${excl_dir}/train_exclusion_patient_ids.json" \
     --format-version v3 \
     --pure-ratio 0.80 \
     --cad-aligned-ratio 0.10 \
@@ -314,14 +403,29 @@ stage_data() {
     --vision-cache \
     --siim-train-negatives \
     --max-oversample-factor 5 \
-    --val-ratio 0.20 \
+    --val-ratio 0.10 \
+    --source-val-ratio padchest=0.25 \
+    --source-val-ratio nih=0 \
+    --nih-root "${NIH_DIR}" \
+    --max-nih 20000 \
+    --max-chexpert 25000 \
+    --max-padchest 10000 \
+    --chexpert-u-ones Atelectasis,Edema \
     --img-cache-dir "${IMG_DIR}" \
-    --out-dir "${DATA_DIR}"
+    --out-dir "${DATA_DIR}" || build_rc=$?
+  if [[ "${build_rc}" -eq 124 ]]; then
+    echo "ERROR: the data build did not finish within ${build_limit} (stalled or too slow); stopping." >&2
+    return 1
+  elif [[ "${build_rc}" -ne 0 ]]; then
+    echo "ERROR: the data build failed (exit code ${build_rc})." >&2
+    return "${build_rc}"
+  fi
 
   mkdir -p "${DATA_DIR}"
   if [[ -f "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" ]]; then
     cp "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" "${DATA_DIR}/heldout_patient_ids.json"
   fi
+  cp "${excl_dir}/nih_test_twins.json" "${excl_dir}/train_exclusion_patient_ids.json" "${DATA_DIR}/"
 
   "${PYTHON_BIN}" execution/verify_locked_testset.py \
     --check-duplicates \
@@ -347,7 +451,8 @@ print(f"Before removal: exact duplicate matches: {exact}, near-duplicate candida
   # Remove every flagged train/val image (exact or near match). The locked test set is never changed.
   "${PYTHON_BIN}" execution/remove_test_duplicates.py \
     --report "${DATA_DIR}/test_duplicate_check.json" \
-    --data-dir "${DATA_DIR}"
+    --data-dir "${DATA_DIR}" \
+    --expand-patient-source nih
 
   "${PYTHON_BIN}" execution/verify_locked_testset.py \
     --check-duplicates \
@@ -372,6 +477,14 @@ if exact > 0 or near > 0:
     print(f"ERROR: duplicates remain against the locked test set after removal; see {p}", file=sys.stderr)
     raise SystemExit(1)
 ' "${DATA_DIR}/test_duplicate_check_after.json"
+
+  # Study 2: SIIM validation images are NIH radiographs without NIH patient IDs; NIH training patients with a
+  # twin of one are removed from training (validation is never changed).
+  "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM --train-source NIH-CXR14
+  if [[ ! -s "${DATA_DIR}/val_twin_removed.json" ]]; then
+    echo "ERROR: the validation-twin check did not write ${DATA_DIR}/val_twin_removed.json" >&2
+    return 1
+  fi
 
   stage_preflight
 }
@@ -431,14 +544,45 @@ stage_train() {
     fi
   fi
 
+  # Study 2: one background run holds every stage. With RUN_DEADLINE_UNIX (set by the notebook's first cell),
+  # training must finish POST_TRAIN_RESERVE_MIN before that deadline so calibrate + cleanup still run; the trainer
+  # stops before an epoch that would not fit and finalizes on its best completed epoch. The timeout is a backstop.
+  local limit="${TRAIN_TIME_LIMIT}"
+  if [[ -n "${RUN_DEADLINE_UNIX:-}" ]]; then
+    if [[ ! "${RUN_DEADLINE_UNIX}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      echo "ERROR: RUN_DEADLINE_UNIX must be a Unix time in seconds, got '${RUN_DEADLINE_UNIX}'." >&2
+      return 1
+    fi
+    local now_s="" train_end="" avail="" hard="" cap=""
+    now_s="$(date +%s)"
+    train_end=$(( ${RUN_DEADLINE_UNIX%.*} - POST_TRAIN_RESERVE_MIN * 60 ))
+    avail=$(( train_end - now_s ))
+    if (( avail < MIN_TRAIN_MIN * 60 )); then
+      echo "ERROR: only $(( avail / 60 )) min left for training before the run deadline (need >= ${MIN_TRAIN_MIN})." >&2
+      return 1
+    fi
+    cap="$(parse_duration_seconds "${TRAIN_TIME_LIMIT}")"
+    cap="${cap%.*}"
+    hard=$(( avail + TRAIN_FINALIZE_SLACK_MIN * 60 ))
+    if (( hard > cap )); then hard="${cap}"; fi
+    limit="${hard}s"
+    train_args+=(--deadline-unix "${train_end}")
+    echo "Run deadline: training finalizes by $(date -u -d "@${train_end}" 2>/dev/null || echo "${train_end}") ($(( avail / 60 )) min available; hard stop after ${hard}s)."
+  fi
+
   local rc=0
-  if run_with_timeout "${TRAIN_TIME_LIMIT}" "${PYTHON_BIN}" "${train_args[@]}"; then
+  if run_with_timeout "${limit}" "${PYTHON_BIN}" "${train_args[@]}"; then
     rc=0
   else
     rc=$?
   fi
 
   if [[ "${rc}" -eq 124 ]]; then
+    if [[ -n "${RUN_DEADLINE_UNIX:-}" ]]; then
+      echo "ERROR: training was stopped by the hard time limit before it could finalize; no go_no_go.json." >&2
+      echo "       last_state.pt is kept (cleanup does not run), so training can be resumed in a new session." >&2
+      return 1
+    fi
     echo "Time limit reached; last completed epoch is saved. Run STAGE=restore then STAGE=train in the next session."
     return 0
   fi
@@ -453,7 +597,12 @@ stage_calibrate() {
   local calib_rc=0
   "${PYTHON_BIN}" execution/calibrate_vision_core.py \
     --train-output-dir "${TRAIN_DIR}" \
-    --out-dir "${CALIB_DIR}" || calib_rc=$?
+    --out-dir "${CALIB_DIR}" \
+    --operating-source CheXpert \
+    --operating-source PadChest-GR \
+    --operating-source SIIM \
+    --per-source-fa CheXpert \
+    --per-source-fa PadChest-GR || calib_rc=$?
 
   if [[ ! -f "${CALIB_DIR}/go_no_go_calibrated.json" ]]; then
     echo "ERROR: calibration produced no go_no_go_calibrated.json (exit code ${calib_rc})" >&2
@@ -512,9 +661,11 @@ stage_test() {
     --train-output-dir "${TRAIN_DIR}" \
     --reports-dir "${RESOLVED_LOCKED_DIR}" \
     --hash-file directives/locked_testset_sha256.json \
-    --decision-rule directives/DECISION_RULE.md \
+    --decision-rule directives/STUDY2_PREREG.md \
     --v31-results "${RESOLVED_V31_JSON}" \
-    --out-dir "${TEST_DIR}"
+    --out-dir "${TEST_DIR}" \
+    --deciding-exclude-source ChestX-Det \
+    --deciding-ids-file directives/study2_deciding_ids.json
 
   "${PYTHON_BIN}" -c '
 import json, os, sys
@@ -526,6 +677,21 @@ with open(p, "r", encoding="utf-8") as fh:
     dec = json.load(fh)
 print("DECISION:", dec.get("decision"))
 ' "${TEST_DIR}/decision.json"
+}
+
+stage_cleanup() {
+  echo "=== [STAGE=cleanup] Removing bulky intermediates so the saved Kaggle output stays small ==="
+  local p=""
+  for p in "${IMG_DIR}" "${SMOKE_DIR}" "${TRAIN_DIR}/last_state.pt" "${TRAIN_DIR}/vision_core_last.pt"; do
+    if [[ -e "${p}" ]]; then
+      rm -rf -- "${p}"
+      echo "Removed ${p}"
+    fi
+  done
+  if [[ -d "${DATA_DIR}" ]]; then
+    find "${DATA_DIR}" -maxdepth 1 \( -name '*.pre_dedup' -o -name '*.pre_valtwin' \) -type f -print -delete
+  fi
+  du -sh "${WORK}" 2>/dev/null || true
 }
 
 stage_restore() {
@@ -562,7 +728,9 @@ stage_restore() {
     fi
   done
 
-  if [[ -f "${DATA_DIR}/train.jsonl" || -f "${DATA_DIR}/val.jsonl" ]]; then
+  if [[ ! -d "${IMG_DIR}" ]]; then
+    echo "NOTE: no ${IMG_DIR} restored (removed by STAGE=cleanup); only STAGE=test can follow, which needs no training images."
+  elif [[ -f "${DATA_DIR}/train.jsonl" || -f "${DATA_DIR}/val.jsonl" ]]; then
     "${PYTHON_BIN}" -c '
 import json, os, sys
 checked = 0
@@ -598,6 +766,7 @@ run_stage() {
     smoke) stage_smoke ;;
     train) stage_train ;;
     calibrate) stage_calibrate ;;
+    cleanup) stage_cleanup ;;
     test) stage_test ;;
     restore) stage_restore ;;
     *)
