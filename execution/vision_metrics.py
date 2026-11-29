@@ -18,7 +18,7 @@ from execution.train_rulebook_vlm import (
     _labels_to_multihot,
     _sample_to_aux_mask,
 )
-from execution.vision_data import canonical_source
+from execution.vision_data import canonical_source, vision_aux_mask
 
 PRIORITY_GROUPS: list[str] = [
     "Pneumothorax",
@@ -138,11 +138,7 @@ def _extract_group_observations(
 
         labels = list(rec.get("labels", []))
         targets = _labels_to_multihot(labels)
-        mask = _sample_to_aux_mask(
-            rec.get("source"),
-            rec.get("uncertain_labels"),
-            positive_labels=labels,
-        )
+        mask = vision_aux_mask(rec)
         pkey = _record_patient_key(rec, idx)
 
         if is_composite:

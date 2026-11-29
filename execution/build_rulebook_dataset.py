@@ -621,6 +621,9 @@ CHESTX_DET_ID2LABEL: dict[int, str] = {
     9: "Mass",
     11: "Pleural Thickening",
 }
+# Mask ID 12 mixes Nodule and Pneumothorax in the HF masks; ID 10 (Nodule) never appears.
+CHESTX_DET_MERGED_NODULE_PTX_ID = 12
+CHESTX_DET_FALLBACK_UNANNOTATED: frozenset[str] = frozenset({"Nodule", "Pneumothorax"})
 
 
 # Canonical `normalize_cxr_to_rgb` imported from `execution.preprocess` above.
@@ -844,6 +847,7 @@ def load_chestx_det_hf(
     ds = load_dataset("natealberti/ChestX-Det", split=split, streaming=streaming)
     records: list[dict[str, Any]] = []
     mask_sigs: list[tuple[bool, bool, bool, int, int]] = []
+    merged_id_present: list[bool] = []
     out_img_dir = Path(img_cache_dir) / f"chestx_det_{split}"
     out_img_dir.mkdir(parents=True, exist_ok=True)
 
@@ -884,6 +888,7 @@ def load_chestx_det_hf(
                     findings.append({"label": canon, "zone": z})
 
         mask_sigs.append((len(uniq_set) == 0, 2 in uniq_set, 5 in uniq_set, img_w, img_h))
+        merged_id_present.append(CHESTX_DET_MERGED_NODULE_PTX_ID in uniq_set)
         records.append({
             "source": f"ChestX-Det-{split}",
             "patient_id": f"chestxdet_{split}_{idx:06d}",
@@ -896,6 +901,7 @@ def load_chestx_det_hf(
 
     # Attempt mathematically verified 1-to-1 upgrade to official Deepwise multi-label boxes
     official = _fetch_official_chestx_det_json(split)
+    verified_official = False
     if official and len(records) <= len(official):
         candidates = [
             ("native", official[: len(records)]),
@@ -911,6 +917,7 @@ def load_chestx_det_hf(
                     rec["findings"] = _findings_from_deepwise_item(it, sig[3], sig[4])
                     if it.get("file_name"):
                         rec["patient_id"] = f"chestxdet_{Path(str(it['file_name'])).stem}"
+                verified_official = True
                 print(
                     f"[Loader] ChestX-Det ({split}): VERIFIED 1-to-1 official Deepwise JSON ({order_name}: "
                     f"empty={empty_ok:.1%}, cardio={cardio_ok:.1%}, eff={eff_ok:.1%}) -> uncorrupted 13-class boxes active!",
@@ -924,8 +931,44 @@ def load_chestx_det_hf(
                 flush=True,
             )
 
+    if not verified_official:
+        records = _apply_chestx_det_mask_fallback_guards(records, merged_id_present, split)
+
     print(f"[Loader] ChestX-Det ({split}): loaded {len(records)} studies", flush=True)
     return records
+
+
+def _apply_chestx_det_mask_fallback_guards(
+    records: list[dict[str, Any]],
+    merged_id_present: list[bool],
+    split: str,
+) -> list[dict[str, Any]]:
+    """
+    Makes mask-fallback ChestX-Det records safe for partial-label training.
+
+    In the natealberti/ChestX-Det `label` masks, Nodule (official ID 10) never appears and ID 12
+    mixes Nodule with Pneumothorax (image counts on the train split: ID 12 = 434 vs official
+    Nodule 313 + Pneumothorax 154). So for every fallback record:
+      - `unannotated_labels` = Nodule + Pneumothorax: neither is supervised in either direction.
+      - records whose ONLY marking is ID 12 are dropped, because their empty findings list would
+        otherwise be read as a Normal study.
+    """
+    if len(records) != len(merged_id_present):
+        raise ValueError("ChestX-Det fallback guard: records and ID-12 flags are misaligned")
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for rec, has_merged in zip(records, merged_id_present):
+        if has_merged and not rec["findings"]:
+            dropped += 1
+            continue
+        rec["unannotated_labels"] = sorted(CHESTX_DET_FALLBACK_UNANNOTATED)
+        kept.append(rec)
+    print(
+        f"[Loader] ChestX-Det ({split}): mask fallback guards -> Nodule/Pneumothorax unannotated on "
+        f"{len(kept)} studies; dropped {dropped} studies marked only with merged ID 12 (not Normal).",
+        flush=True,
+    )
+    return kept
 
 
 def load_chexpert_hf(
@@ -1777,6 +1820,8 @@ def format_vlm_chat_sample(
     }
     if findings_span is not None:
         sample_out["findings_span"] = findings_span
+    if "unannotated_labels" in record:
+        sample_out["unannotated_labels"] = sorted({str(lbl) for lbl in (record.get("unannotated_labels") or []) if str(lbl)})
     if "uncertain_labels" in record:
         pos_set = set(sample_out["labels"])
         sample_out["uncertain_labels"] = sorted(

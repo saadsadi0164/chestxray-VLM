@@ -44,6 +44,28 @@ REQUIRED_LONG_SIDE = 512
 _CHESTXDET_FALLBACK_RE = re.compile(r"^chestxdet_(train|test)_\d{6}$")
 _CHEXPERT_FALLBACK_RE = re.compile(r"^chexpert_\d{6}$")
 _MANIFEST_FORBIDDEN_KEYS = frozenset({"image_path", "study_id", "messages", "gt_findings", "findings"})
+# ChestX-Det mask-fallback rows must carry these as `unannotated_labels` (see
+# build_rulebook_dataset._apply_chestx_det_mask_fallback_guards); otherwise fallback IDs are refused.
+CHESTXDET_FALLBACK_REQUIRED_UNANNOTATED = frozenset({"Nodule", "Pneumothorax"})
+
+
+def vision_aux_mask(rec: dict[str, Any]) -> torch.Tensor:
+    """
+    Vision-core supervision mask for one record: the source/uncertain mask from
+    `_sample_to_aux_mask`, then every class in `unannotated_labels` zeroed regardless of
+    whether it is listed as positive (that source cannot say anything about it).
+    """
+    labels = rec.get("labels")
+    mask = _sample_to_aux_mask(
+        rec.get("source"),
+        rec.get("uncertain_labels"),
+        positive_labels=labels,
+    )
+    for lbl in rec.get("unannotated_labels") or []:
+        idx = AUX_CLASS_TO_IDX.get(lbl)
+        if idx is not None:
+            mask[idx] = 0.0
+    return mask
 
 
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> Path:
@@ -241,12 +263,22 @@ def _validate_record_metadata(
     if isinstance(raw_sid, str) and raw_sid.strip():
         candidate_ids.append(raw_sid.strip())
 
+    unannotated = rec.get("unannotated_labels")
+    if unannotated is not None:
+        if not isinstance(unannotated, list):
+            raise ValueError(f"{split_name} row {idx}: 'unannotated_labels' must be a list")
+        for ulbl in unannotated:
+            if not isinstance(ulbl, str) or ulbl not in AUX_CLASS_TO_IDX or ulbl == "Normal":
+                raise ValueError(f"{split_name} row {idx}: invalid 'unannotated_labels' entry {ulbl!r}")
+
     if src_canon == "ChestX-Det":
+        guarded = CHESTXDET_FALLBACK_REQUIRED_UNANNOTATED.issubset(set(unannotated or []))
         for cid in candidate_ids:
-            if _CHESTXDET_FALLBACK_RE.match(cid):
+            if _CHESTXDET_FALLBACK_RE.match(cid) and not guarded:
                 raise ValueError(
-                    f"{split_name} row {idx}: ChestX-Det fallback ID {cid!r} detected "
-                    "(official labels likely failed to load)"
+                    f"{split_name} row {idx}: ChestX-Det fallback ID {cid!r} detected without the mask-fallback "
+                    "guards (unannotated_labels must include Nodule and Pneumothorax); rebuild the dataset "
+                    "with the current build_rulebook_dataset.py"
                 )
     elif src_canon == "CheXpert":
         for cid in candidate_ids:
@@ -360,11 +392,7 @@ def _compute_split_counts(records: list[dict[str, Any]]) -> dict[str, Any]:
         by_source_patients[src].add(pkey)
 
         targets = _labels_to_multihot(rec.get("labels", []))
-        mask = _sample_to_aux_mask(
-            rec.get("source"),
-            rec.get("uncertain_labels"),
-            positive_labels=rec.get("labels"),
-        )
+        mask = vision_aux_mask(rec)
         for c_idx in range(len(AUX_CLASSES)):
             if mask[c_idx].item() > 0.5:
                 ann_patients[c_idx].add(pkey)
@@ -603,11 +631,7 @@ class VisionCoreDataset(Dataset):
         pixel_values = rgb_image_to_tensor(image)
         labels = list(rec.get("labels", []))
         targets = _labels_to_multihot(labels)
-        mask = _sample_to_aux_mask(
-            rec.get("source"),
-            rec.get("uncertain_labels"),
-            positive_labels=labels,
-        )
+        mask = vision_aux_mask(rec)
         return {
             "pixel_values": pixel_values,
             "targets": targets,

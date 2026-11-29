@@ -157,13 +157,31 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertIn("--vision-cache", build_args)
 
             # Duplicate check call against locked set -> test_duplicate_check.json
+            # Check -> remove flagged train/val rows -> re-check (must be clean) -> preflight
             dup_calls = [c for c in calls if c and c[0] == "execution/verify_locked_testset.py"]
-            self.assertEqual(len(dup_calls), 1)
-            dup_args = dup_calls[0][1:]
-            self.assertIn("--check-duplicates", dup_args)
-            self.assertIn(str(Path(env["DATA_DIR"]) / "train.jsonl"), dup_args)
-            self.assertIn(str(Path(env["DATA_DIR"]) / "val.jsonl"), dup_args)
-            self.assertIn(str(Path(env["DATA_DIR"]) / "test_duplicate_check.json"), dup_args)
+            self.assertEqual(len(dup_calls), 2)
+            for dup_call, report_name in zip(dup_calls, ("test_duplicate_check.json", "test_duplicate_check_after.json")):
+                dup_args = dup_call[1:]
+                self.assertIn("--check-duplicates", dup_args)
+                self.assertIn(str(Path(env["DATA_DIR"]) / "train.jsonl"), dup_args)
+                self.assertIn(str(Path(env["DATA_DIR"]) / "val.jsonl"), dup_args)
+                self.assertIn(str(Path(env["DATA_DIR"]) / report_name), dup_args)
+            dedup_calls = [c for c in calls if c and c[0] == "execution/remove_test_duplicates.py"]
+            self.assertEqual(len(dedup_calls), 1)
+            self.assertEqual(
+                dedup_calls[0][1:],
+                ["--report", str(Path(env["DATA_DIR"]) / "test_duplicate_check.json"), "--data-dir", env["DATA_DIR"]],
+            )
+            order = [c[0] for c in calls if c and c[0] in (
+                "execution/verify_locked_testset.py", "execution/remove_test_duplicates.py")]
+            self.assertEqual(order, [
+                "execution/verify_locked_testset.py",
+                "execution/remove_test_duplicates.py",
+                "execution/verify_locked_testset.py",
+            ])
+            after_checks = [c for c in calls if c and c[0] == "-c" and "After removal" in c[1]]
+            self.assertEqual(len(after_checks), 1)
+            self.assertEqual(after_checks[0][2], str(Path(env["DATA_DIR"]) / "test_duplicate_check_after.json"))
 
             # Preflight runs at end of data
             self.assertTrue(any(c and c[0] == "-c" and "validate_and_split_inputs" in c[1] for c in calls))
@@ -579,6 +597,45 @@ cp {shlex.quote(str(payload_file))} {shlex.quote(str(root / "work" / "vision_cal
             self.assertIn("0.68", res.stdout)
             self.assertIn("True", res.stdout)
             self.assertIn("0.15", res.stdout)
+
+
+    def test_10_data_stage_fails_if_duplicates_remain_after_removal(self) -> None:
+        """The post-removal re-check is a hard gate: any exact or near match left stops before preflight."""
+        for after_exact, after_near, should_pass in ((0, 0, True), (0, 1, False), (1, 0, False)):
+            with self.subTest(after_exact=after_exact, after_near=after_near):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _create_fake_locked_dir(root / "locked_input")
+                    call_log = root / "calls.jsonl"
+                    real_py = shlex.quote(os.sys.executable)
+                    stub = f"""#!/usr/bin/env bash
+set -euo pipefail
+{real_py} -c 'import json,sys; open(sys.argv[1],"a").write(json.dumps(sys.argv[2:])+"\\n")' {shlex.quote(str(call_log))} "$@"
+if [[ "$1" == "execution/verify_locked_testset.py" ]]; then
+  out=""; prev=""
+  for a in "$@"; do [[ "$prev" == "--dup-report-json" ]] && out="$a"; prev="$a"; done
+  if [[ "$out" == *_after.json ]]; then e={after_exact}; n={after_near}; else e=1; n=3; fi
+  printf '{{"exact_match_count": %s, "perceptual_match_count": %s}}' "$e" "$n" > "$out"
+  exit 0
+fi
+if [[ "$1" == "-c" ]]; then
+  case "$2" in *"removal:"*) exec {real_py} "$@";; esac
+fi
+exit 0
+"""
+                    fake_py = _write_executable(root / "bin" / "dispatch_py.sh", stub)
+                    env = self._base_env(root, fake_py)
+                    res = self._run_stage("data", env)
+                    calls = self._read_recorded_calls(call_log)
+                    preflight_called = any(c and c[0] == "-c" and "validate_and_split_inputs" in c[1] for c in calls)
+                    self.assertIn("Before removal: exact duplicate matches: 1, near-duplicate candidates: 3", res.stdout)
+                    if should_pass:
+                        self.assertEqual(res.returncode, 0, msg=res.stderr)
+                        self.assertTrue(preflight_called)
+                    else:
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("duplicates remain", res.stdout + res.stderr)
+                        self.assertFalse(preflight_called)
 
 
 if __name__ == "__main__":

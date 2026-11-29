@@ -319,12 +319,37 @@ with open(p, "r", encoding="utf-8") as fh:
     rep = json.load(fh)
 exact = int(rep.get("exact_match_count", 0))
 near = int(rep.get("perceptual_match_count", 0))
-print(f"Near-duplicate candidates (for manual review): {near}")
-print(f"Exact duplicate matches: {exact}")
-if exact > 0:
-    print(f"ERROR: Found {exact} exact duplicate(s) against locked test set; see {p}", file=sys.stderr)
-    raise SystemExit(1)
+print(f"Before removal: exact duplicate matches: {exact}, near-duplicate candidates: {near}")
 ' "${DATA_DIR}/test_duplicate_check.json"
+
+  # Remove every flagged train/val image (exact or near match). The locked test set is never changed.
+  "${PYTHON_BIN}" execution/remove_test_duplicates.py \
+    --report "${DATA_DIR}/test_duplicate_check.json" \
+    --data-dir "${DATA_DIR}"
+
+  "${PYTHON_BIN}" execution/verify_locked_testset.py \
+    --check-duplicates \
+    --manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl" \
+    --patient-ids "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
+    --images-dir "${RESOLVED_LOCKED_DIR}/test_images" \
+    --compare-jsonl "${DATA_DIR}/train.jsonl" "${DATA_DIR}/val.jsonl" \
+    --dup-report-json "${DATA_DIR}/test_duplicate_check_after.json"
+
+  "${PYTHON_BIN}" -c '
+import json, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print(f"ERROR: Missing duplicate report JSON: {p}", file=sys.stderr)
+    raise SystemExit(1)
+with open(p, "r", encoding="utf-8") as fh:
+    rep = json.load(fh)
+exact = int(rep.get("exact_match_count", 0))
+near = int(rep.get("perceptual_match_count", 0))
+print(f"After removal: exact duplicate matches: {exact}, near-duplicate candidates: {near}")
+if exact > 0 or near > 0:
+    print(f"ERROR: duplicates remain against the locked test set after removal; see {p}", file=sys.stderr)
+    raise SystemExit(1)
+' "${DATA_DIR}/test_duplicate_check_after.json"
 
   stage_preflight
 }

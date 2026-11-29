@@ -109,10 +109,10 @@ Run each cell and wait for it to finish before running the next:
 
 #### If `STAGE=preflight` (run automatically at the end of `STAGE=data`) stops:
 Do **not** edit any code or manifests. Copy the screen output, `/kaggle/working/logs/data_*.log`, and the output of `!find /kaggle/input -maxdepth 3`, and send them to Claude:
-- **ChestX-Det fallback IDs**: official Deepwise JSON annotations failed to download cleanly while streaming ChestX-Det.
+- **ChestX-Det fallback IDs without guards**: the dataset was built with older code. ChestX-Det mask-fallback rows must carry `unannotated_labels` (Nodule, Pneumothorax); rebuild with the current code.
 - **CheXpert real patient IDs missing**: a streamed CheXpert row lacked a real patient identifier.
 - **`INSUFFICIENT_DATA`**: one of the priority pathology groups had 0 positives or 0 negatives in `val_select` or `val_calib`.
-- **Duplicate check stopped on exact match**: an exact normalized duplicate was found against the locked test set (`test_duplicate_check.json`).
+- **Duplicates remain after removal**: `STAGE=data` removes every train/val image flagged as an exact or near match of a locked test image (originals kept as `*.pre_dedup`, list in `dedup_removed.json`), then re-checks into `test_duplicate_check_after.json`. It stops if anything is still flagged. The locked test set is never changed.
 
 #### **STOP HERE** after `smoke` finishes:
 Keep your live session open and send Claude:
