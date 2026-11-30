@@ -235,11 +235,24 @@ def patient_split_bucket(patient_key: str) -> str:
 def split_val_by_patient(
     val_records: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Splits validation records by patient key into `(val_select, val_calib)`."""
+    """
+    Splits validation records by patient key into `(val_select, val_calib)`. A record with an explicit
+    `val_role` ("select" / "calib", Study 3: fresh CheXpert patients -> calib) keeps that role; every record of
+    one patient must then carry the same role.
+    """
     val_select: list[dict[str, Any]] = []
     val_calib: list[dict[str, Any]] = []
+    roles: dict[str, str] = {}
     for idx, rec in enumerate(val_records):
         pkey = _record_patient_key(rec, idx)
+        role = rec.get("val_role")
+        if role is not None:
+            if role not in ("select", "calib"):
+                raise ValueError(f"val record {idx}: val_role must be 'select' or 'calib', got {role!r}")
+            if roles.setdefault(pkey, role) != role:
+                raise ValueError(f"Patient {pkey} has validation records with different val_role values")
+            (val_select if role == "select" else val_calib).append(rec)
+            continue
         if patient_split_bucket(pkey) == "val_select":
             val_select.append(rec)
         else:
@@ -592,7 +605,7 @@ def validate_and_split_inputs(
     }
 
     manifest: dict[str, Any] = {
-        "split_rule": f'sha256("{VAL_SPLIT_SALT}" + patient_key)[0] % 2 == 0 -> val_select else val_calib',
+        "split_rule": f'records with val_role keep it; otherwise sha256("{VAL_SPLIT_SALT}" + patient_key)[0] % 2 == 0 -> val_select else val_calib',
         "split_salt": VAL_SPLIT_SALT,
         "inputs": input_hashes,
         "splits": split_hashes,
@@ -633,6 +646,55 @@ def validate_and_split_inputs(
     }
 
 
+TRAIN_AUGMENTATIONS = ("v31", "mild")
+
+
+def _augment_cxr_mild(image: Image.Image, image_size: int, aug_variant: int = 0) -> Image.Image:
+    """
+    Study 3 training augmentation (non-flip). Compared with v3.1's `_augment_cxr_nonflip` it drops the
+    224-384 px downscale-and-back (p=0.5), which erased small findings (pneumothorax rims, nodules, fractures):
+      - small affine: rotation +-5 deg, scale 0.90-1.10, translation +-3% (p=0.7; black fill like the letterbox)
+      - light JPEG re-compression quality 85-95 (p=0.2)
+      - brightness & contrast jitter 0.90-1.10 (p=0.7; oversampled copies always jittered)
+    NEVER flips, so left/right laterality stays exact. Output size is always (image_size, image_size).
+    """
+    import io
+    import random
+
+    from PIL import ImageEnhance
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    if aug_variant > 0 or random.random() < 0.70:
+        angle = random.uniform(-5.0, 5.0)
+        scale = random.uniform(0.90, 1.10)
+        tx = random.uniform(-0.03, 0.03) * image_size
+        ty = random.uniform(-0.03, 0.03) * image_size
+        import math as _m
+
+        cx = cy = image_size / 2.0
+        a = _m.radians(angle)
+        cos_a, sin_a = _m.cos(a) / scale, _m.sin(a) / scale
+        # inverse affine (output -> input) around the centre
+        coeffs = (cos_a, sin_a, cx - cos_a * (cx + tx) - sin_a * (cy + ty),
+                  -sin_a, cos_a, cy + sin_a * (cx + tx) - cos_a * (cy + ty))
+        image = image.transform((image_size, image_size), Image.AFFINE, coeffs, resample=resample, fillcolor=(0, 0, 0))
+    if random.random() < 0.20:
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=random.randint(85, 95))
+        buf.seek(0)
+        with Image.open(buf) as jpeg_img:
+            image = jpeg_img.convert("RGB")
+    if image.size != (image_size, image_size):
+        image = image.resize((image_size, image_size), resample)
+    if aug_variant > 0 or random.random() < 0.70:
+        variant_shift = (((aug_variant % 5) - 2) * 0.015) if aug_variant > 0 else 0.0
+        b_factor = max(0.90, min(1.10, random.uniform(0.90, 1.10) + variant_shift))
+        c_factor = max(0.90, min(1.10, random.uniform(0.90, 1.10) - variant_shift))
+        image = ImageEnhance.Brightness(image).enhance(b_factor)
+        image = ImageEnhance.Contrast(image).enhance(c_factor)
+    return image
+
+
 class VisionCoreDataset(Dataset):
     """
     Loads preprocessed 512px images via `preprocess_to_rgb_image`, applies non-flip
@@ -644,10 +706,14 @@ class VisionCoreDataset(Dataset):
         records: list[dict[str, Any]],
         image_size: int = RAD_DINO_IMAGE_SIZE,
         is_train: bool = False,
+        augmentation: str = "v31",
     ) -> None:
+        if augmentation not in TRAIN_AUGMENTATIONS:
+            raise ValueError(f"augmentation must be one of {TRAIN_AUGMENTATIONS}, got {augmentation!r}")
         self.records = list(records)
         self.image_size = int(image_size)
         self.is_train = bool(is_train)
+        self.augmentation = augmentation
 
     def __len__(self) -> int:
         return len(self.records)
@@ -657,7 +723,8 @@ class VisionCoreDataset(Dataset):
         image = preprocess_to_rgb_image(rec["image_path"], self.image_size)
         if self.is_train:
             aug_variant = int(rec.get("aug_variant", 0))
-            image = _augment_cxr_nonflip(image, self.image_size, aug_variant=aug_variant)
+            aug_fn = _augment_cxr_mild if self.augmentation == "mild" else _augment_cxr_nonflip
+            image = aug_fn(image, self.image_size, aug_variant=aug_variant)
             assert image.size == (self.image_size, self.image_size), (
                 f"Expected augmented image size {(self.image_size, self.image_size)}, got {image.size}"
             )
@@ -696,6 +763,7 @@ def build_dataloaders(
     num_workers: int = 2,
     seed: int = 42,
     generator: torch.Generator | None = None,
+    augmentation: str = "v31",
 ) -> tuple[DataLoader, DataLoader, torch.Generator]:
     """
     Constructs train and val_select DataLoaders (`val_calib` is NEVER opened here).
@@ -704,7 +772,7 @@ def build_dataloaders(
         generator = torch.Generator()
         generator.manual_seed(int(seed))
 
-    train_ds = VisionCoreDataset(train_records, image_size=image_size, is_train=True)
+    train_ds = VisionCoreDataset(train_records, image_size=image_size, is_train=True, augmentation=augmentation)
     val_ds = VisionCoreDataset(val_select_records, image_size=image_size, is_train=False)
 
     pin = torch.cuda.is_available()

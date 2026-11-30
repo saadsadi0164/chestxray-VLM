@@ -13,7 +13,7 @@ import math
 import os
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -82,6 +82,23 @@ APP_TARGET_NORMAL_BIAS_LT = 0.15
 APP_TARGET_MACRO_SENS_GE = 0.60
 APP_TARGET_FALSE_ALARM_LT = 0.25
 APP_TARGET_COMPLIANCE_GE = 0.95
+
+# Study 3 (STUDY3_PREREG.md): test-aligned gate. Out-of-fold estimates of the locked-test metrics themselves,
+# weighted to the 175-study deciding set's source mix, with margins of about 90% pass probability per target.
+GATE_RULES = ("amendment01", "test_aligned_v1")
+DECIDING_FINDINGS = (
+    "Lung Opacity", "Enlarged Cardiomediastinum", "Pneumothorax", "Edema", "Support Devices",
+    "Cardiomegaly", "Atelectasis", "Effusion", "Consolidation", "Pneumonia",
+)
+TEST_NORMAL_MIX = {"CheXpert": 26, "PadChest-GR": 37}
+TEST_ABNORMAL_MIX = {"CheXpert": 67, "PadChest-GR": 9, "SIIM": 36}
+TA_MAX_FALSE_ALARM = 0.18
+TA_MAX_NORMAL_BIAS = 0.10
+TA_MIN_MACRO10 = 0.67
+TA_MIN_FINDING_SUPPORT = 5
+TA_MIN_NORMALS = {"CheXpert": 100, "PadChest-GR": 50}
+TA_MIN_ABNORMALS = {"CheXpert": 100, "PadChest-GR": 10, "SIIM": 10}
+SUPPRESS_MIN_POSITIVES_DEFAULT = 10
 
 _FORBIDDEN_TEST_PATH_TOKENS = ("test_manifest", "heldout_patient_ids", "test_images")
 
@@ -555,7 +572,9 @@ def score_studies_with_thresholds(
     if probs_matrix.shape[1] != len(FINDING_CLASSES):
         raise ValueError(f"Expected {len(FINDING_CLASSES)} columns in probs_matrix, got {probs_matrix.shape[1]}")
 
-    thresh_arr = np.asarray([float(thresholds[cls]) for cls in FINDING_CLASSES], dtype=np.float64)
+    # A threshold of None means the class is suppressed (never reported), as in vision_inference.
+    thresh_arr = np.asarray([np.inf if thresholds[cls] is None else float(thresholds[cls]) for cls in FINDING_CLASSES],
+                            dtype=np.float64)
     scored_records: list[dict[str, Any]] = []
     for idx, study in enumerate(studies):
         row = probs_matrix[idx]
@@ -948,6 +967,84 @@ def _feasibility_reasons(fa: float | None, nb: float | None, fa_ub: float | None
     return reasons
 
 
+def apply_suppression(thresholds: dict[str, float], suppressed: Sequence[str]) -> dict[str, float | None]:
+    """Sets suppressed classes to None (never reported); every other threshold unchanged."""
+    sup = set(suppressed)
+    return {cls: (None if cls in sup else thr) for cls, thr in thresholds.items()}
+
+
+def choose_suppressed_classes(
+    studies: Sequence[dict[str, Any]], min_positives: int = SUPPRESS_MIN_POSITIVES_DEFAULT
+) -> list[str]:
+    """
+    Study 3 frozen rule: a finding class with fewer than `min_positives` positive studies in the operating
+    val_calib studies cannot be calibrated, so it is suppressed from the abnormal decision and the report.
+    The 10 deciding findings are never suppressed.
+    """
+    counts = Counter(lbl for st in studies for lbl in st["gt_findings"])
+    return sorted(c for c in FINDING_CLASSES if c not in DECIDING_FINDINGS and counts.get(c, 0) < int(min_positives))
+
+
+def test_aligned_metrics(oof_scored: Sequence[dict[str, Any]], studies: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Out-of-fold estimates of the locked-test metrics, weighted to the deciding set's source mix:
+    false alarm = sum_s w_s * FA_s over TEST_NORMAL_MIX; normal bias = sum_s w_s * NB_s over TEST_ABNORMAL_MIX;
+    macro sensitivity over DECIDING_FINDINGS (a finding counts as detected iff it is in the predicted report).
+    """
+    by_src_norm: dict[str, list[bool]] = defaultdict(list)
+    by_src_abn: dict[str, list[bool]] = defaultdict(list)
+    tp: Counter = Counter()
+    sup: Counter = Counter()
+    for rec, st in zip(oof_scored, studies):
+        src = canonical_source(st["source"])
+        if st["gt_is_normal"]:
+            by_src_norm[src].append(bool(rec["false_alarm"]))
+        else:
+            by_src_abn[src].append(not rec["pred_findings"])
+        for f in DECIDING_FINDINGS:
+            if f in st["gt_findings"]:
+                sup[f] += 1
+                tp[f] += int(f in rec["pred_findings"])
+    problems: list[str] = []
+
+    def _mix(mix: dict[str, int], data: dict[str, list[bool]], minimum: dict[str, int], what: str):
+        rates = {}
+        for src in mix:
+            vals = data.get(src, [])
+            rates[src] = {"n": len(vals), "rate": (sum(vals) / len(vals)) if vals else None}
+            if len(vals) < minimum.get(src, 1):
+                problems.append(f"{what}: {src} has {len(vals)} studies (need >= {minimum.get(src, 1)})")
+        tot = float(sum(mix.values()))
+        if any(r["rate"] is None for r in rates.values()):
+            return None, rates
+        return sum(mix[s] / tot * rates[s]["rate"] for s in mix), rates
+
+    fa, fa_src = _mix(TEST_NORMAL_MIX, by_src_norm, TA_MIN_NORMALS, "normals")
+    nb, nb_src = _mix(TEST_ABNORMAL_MIX, by_src_abn, TA_MIN_ABNORMALS, "abnormal studies")
+    per_finding = {f: {"tp": int(tp[f]), "support": int(sup[f]),
+                       "sensitivity": (tp[f] / sup[f]) if sup[f] else None} for f in DECIDING_FINDINGS}
+    thin = [f for f, v in per_finding.items() if v["support"] < TA_MIN_FINDING_SUPPORT]
+    if thin:
+        problems.append(f"deciding findings with < {TA_MIN_FINDING_SUPPORT} validation positives: {thin}")
+    defined = [v["sensitivity"] for v in per_finding.values() if v["sensitivity"] is not None]
+    macro = None if (thin or not defined) else sum(defined) / len(defined)
+    return {"false_alarm_test_mix": fa, "normal_bias_test_mix": nb, "macro_sensitivity_10": macro,
+            "false_alarm_by_source": fa_src, "normal_bias_by_source": nb_src, "per_finding": per_finding,
+            "data_problems": problems}
+
+
+def _test_aligned_reasons(ta: dict[str, Any]) -> list[str]:
+    reasons = list(ta["data_problems"])
+    fa, nb, m = ta["false_alarm_test_mix"], ta["normal_bias_test_mix"], ta["macro_sensitivity_10"]
+    if fa is None or fa > TA_MAX_FALSE_ALARM:
+        reasons.append(f"test-mix false alarm {fa} > {TA_MAX_FALSE_ALARM:.2f}")
+    if nb is None or nb > TA_MAX_NORMAL_BIAS:
+        reasons.append(f"test-mix normal bias {nb} > {TA_MAX_NORMAL_BIAS:.2f}")
+    if m is None or m < TA_MIN_MACRO10:
+        reasons.append(f"macro sensitivity over the 10 deciding findings {m} < {TA_MIN_MACRO10:.2f}")
+    return reasons
+
+
 def select_operating_point_crossfit(
     studies: Sequence[dict[str, Any]],
     probs_matrix: np.ndarray,
@@ -955,8 +1052,15 @@ def select_operating_point_crossfit(
     t_grid: Sequence[float] | np.ndarray | None = None,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
     per_source_fa_sources: Sequence[str] = (),
+    gate_rule: str = "amendment01",
+    suppressed_classes: Sequence[str] = (),
 ) -> dict[str, Any]:
     """
+    `gate_rule` (Study 3): "test_aligned_v1" makes feasibility = `_test_aligned_reasons` (test-mix false alarm,
+    test-mix normal bias, macro over the 10 deciding findings) and chooses the feasible t with the highest
+    10-finding macro; pooled limits, bootstrap bounds and per-source false alarms are then reported, not binding.
+    `suppressed_classes` are never reported (threshold None) at any t, nor in the final thresholds.
+
     `per_source_fa_sources` (Study 2): each listed source must also meet the false-alarm limit on its own
     out-of-fold normals (in addition to the pooled limits).
 
@@ -978,6 +1082,11 @@ def select_operating_point_crossfit(
         "fold_b_patients": len({studies[i]["patient_key"] for i in fold_idx["B"]}),
     }
     grid_vals = [float(t) for t in (build_t_grid() if t_grid is None else t_grid)]
+    if gate_rule not in GATE_RULES:
+        raise ValueError(f"gate_rule must be one of {GATE_RULES}, got {gate_rule!r}")
+    test_aligned = gate_rule == "test_aligned_v1"
+    base["gate_rule"] = gate_rule
+    base["suppressed_classes"] = sorted(suppressed_classes)
 
     ref_mask = _normal_reference_mask(studies)
     probs_matrix = np.asarray(probs_matrix, dtype=np.float64)
@@ -1002,7 +1111,7 @@ def select_operating_point_crossfit(
     for t_val in grid_vals:
         oof: dict[int, dict[str, Any]] = {}
         for fit_f, eval_f in (("A", "B"), ("B", "A")):
-            thr = compute_max_z_thresholds(fold_refs[fit_f], t_val)
+            thr = apply_suppression(compute_max_z_thresholds(fold_refs[fit_f], t_val), suppressed_classes)
             e_idx = fold_idx[eval_f]
             scored, _, _ = score_studies_with_thresholds([studies[i] for i in e_idx], probs_matrix[e_idx], thr)
             for i, rec in zip(e_idx, scored):
@@ -1018,7 +1127,9 @@ def select_operating_point_crossfit(
         abn_n = int(clinical["abnormal_studies"])
         fa = (int(clinical["false_alarm_count"]) / norm_n) if norm_n > 0 else None
         nb = (int(clinical["normal_bias_count"]) / abn_n) if abn_n > 0 else None
-        reasons = _feasibility_reasons(fa, nb, boot["false_alarm_upper_bound"], boot["normal_bias_upper_bound"])
+        pooled_reasons = _feasibility_reasons(fa, nb, boot["false_alarm_upper_bound"], boot["normal_bias_upper_bound"])
+        ta = test_aligned_metrics(oof_scored, studies) if test_aligned else None
+        reasons = _test_aligned_reasons(ta) if test_aligned else pooled_reasons
         per_src_fa: dict[str, Any] = {}
         for src in per_source_fa_sources:
             src_c = canonical_source(src)
@@ -1026,7 +1137,7 @@ def select_operating_point_crossfit(
                          if st["gt_is_normal"] and canonical_source(st["source"]) == src_c]
             rate = (sum(1 for r in norm_recs if r["false_alarm"]) / len(norm_recs)) if norm_recs else None
             per_src_fa[src_c] = {"normal_studies": len(norm_recs), "false_alarm_rate": rate}
-            if rate is None or rate > MAX_FALSE_ALARM_RATE:
+            if (rate is None or rate > MAX_FALSE_ALARM_RATE) and not test_aligned:
                 reasons.append(f"cross_fitted_false_alarm_rate[{src_c}] {rate} > {MAX_FALSE_ALARM_RATE:.2f}")
         grid_entries.append({
             "t": t_val,
@@ -1042,6 +1153,8 @@ def select_operating_point_crossfit(
             "cross_fitted_eight_group_macro_sensitivity": eight["macro_sensitivity"],
             "rulebook_compliance": float(clinical["rulebook_compliance"]),
             "per_source_false_alarm": per_src_fa,
+            "test_aligned": ta,
+            "pooled_amendment01_reasons": pooled_reasons if test_aligned else None,
             "feasible": not reasons,
             "infeasibility_reasons": reasons,
         })
@@ -1054,9 +1167,12 @@ def select_operating_point_crossfit(
                 "chosen_t": None, "chosen_thresholds": None, "chosen_entry": None, "grid": grid_entries,
                 "oof_scored_records": None, "oof_clinical": None, "oof_eight_group": None}
 
-    best = max(feasible, key=lambda e: (e["cross_fitted_macro_sensitivity"], e["t"]))
+    if test_aligned:
+        best = max(feasible, key=lambda e: (e["test_aligned"]["macro_sensitivity_10"], e["t"]))
+    else:
+        best = max(feasible, key=lambda e: (e["cross_fitted_macro_sensitivity"], e["t"]))
     t_best = float(best["t"])
-    final_thresholds = compute_max_z_thresholds(probs_matrix[ref_mask], t_best)
+    final_thresholds = apply_suppression(compute_max_z_thresholds(probs_matrix[ref_mask], t_best), suppressed_classes)
     oof_scored, oof_clin, oof_eight = oof_by_t[t_best]
     return {**base, "status": "OK", "feasible": True, "reason": None, "chosen_t": t_best,
             "chosen_thresholds": final_thresholds, "chosen_entry": best, "grid": grid_entries,
@@ -1249,8 +1365,13 @@ def build_calibrated_go_no_go(
     hashes: dict[str, Any],
     seed: int = 42,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
+    gate_rule: str = "amendment01",
 ) -> dict[str, Any]:
-    """Builds `go_no_go_calibrated.json` payload with honest gates and secondary diagnostics."""
+    """
+    Builds `go_no_go_calibrated.json` payload with honest gates and secondary diagnostics.
+    Study 3 (`gate_rule="test_aligned_v1"`): PASS_VALIDATION iff a t meets the test-aligned gate; the AUROC and
+    8-group sensitivity gates are computed and reported with `binding: false`.
+    """
     val_calib_auroc = float(val_calib_eval["selection_score"])
     auroc_pass = (float(val_select_auroc) >= AUROC_GATE) and (val_calib_auroc >= AUROC_GATE)
 
@@ -1269,7 +1390,8 @@ def build_calibrated_go_no_go(
         sens_reason = str(cross_fit_res["reason"])
 
     feasible_full = bool(full_opt_res["feasible"])
-    overall_pass = auroc_pass and sens_pass and feasible_full
+    test_aligned = gate_rule == "test_aligned_v1"
+    overall_pass = feasible_full if test_aligned else (auroc_pass and sens_pass and feasible_full)
 
     oof_scored = cross_fit_res["oof_scored_records"]
     oof_clin = cross_fit_res["oof_clinical"]
@@ -1383,7 +1505,20 @@ def build_calibrated_go_no_go(
         "overall": "PASS_VALIDATION" if overall_pass else "FAIL",
         "status": str(full_opt_res["status"]),
         "note": "Validation results do not replace the test run.",
+        "gate_rule": gate_rule,
+        "test_aligned_gate": ({
+            "binding": True,
+            "limits": {"false_alarm_test_mix_le": TA_MAX_FALSE_ALARM, "normal_bias_test_mix_le": TA_MAX_NORMAL_BIAS,
+                       "macro_sensitivity_10_ge": TA_MIN_MACRO10, "min_finding_support": TA_MIN_FINDING_SUPPORT,
+                       "min_normals": TA_MIN_NORMALS, "min_abnormals": TA_MIN_ABNORMALS},
+            "test_normal_mix": TEST_NORMAL_MIX, "test_abnormal_mix": TEST_ABNORMAL_MIX,
+            "deciding_findings": list(DECIDING_FINDINGS),
+            "status": "PASS" if feasible_full else "FAIL",
+            "chosen_entry": full_opt_res.get("chosen_entry"),
+            "suppressed_classes": full_opt_res.get("suppressed_classes", []),
+        } if test_aligned else None),
         "auroc_gate": {
+            "binding": not test_aligned,
             "threshold": AUROC_GATE,
             "val_select": float(val_select_auroc),
             "val_calib": val_calib_auroc,
@@ -1394,6 +1529,7 @@ def build_calibrated_go_no_go(
             "val_calib_low_count_groups": val_calib_eval["low_count_groups"],
         },
         "sensitivity_gate": {
+            "binding": not test_aligned,
             "threshold": SENSITIVITY_GATE,
             "metric": "cross_fitted_8_group_macro_sensitivity (Nodule/Mass = either; SIIM excluded)",
             "value": cf_sens_val,
@@ -1475,8 +1611,13 @@ def run_calibration(
     n_resamples: int = BOOTSTRAP_RESAMPLES,
     operating_sources: Sequence[str] = (),
     per_source_fa_sources: Sequence[str] = (),
+    gate_rule: str = "amendment01",
+    suppress_min_positives: int | None = None,
 ) -> dict[str, Any]:
     """
+    `gate_rule` / `suppress_min_positives` (Study 3): see `select_operating_point_crossfit` and
+    `choose_suppressed_classes` (None = no class suppressed).
+
     `operating_sources` (Study 2): the operating point, thresholds, false-alarm / normal-bias checks and the
     sensitivity gate use only val_calib studies from these sources (those present in the deciding test);
     AUROC gates and diagnostics still use all of val_calib. Default () = all sources (Amendment 01).
@@ -1513,6 +1654,8 @@ def run_calibration(
         val_calib_studies = [val_calib_studies[i] for i in keep]
         probs_matrix = probs_matrix[keep]
     t_grid = build_t_grid()
+    suppressed = (choose_suppressed_classes(val_calib_studies, suppress_min_positives)
+                  if suppress_min_positives is not None else [])
     op_res = select_operating_point_crossfit(
         val_calib_studies,
         probs_matrix,
@@ -1520,6 +1663,8 @@ def run_calibration(
         t_grid=t_grid,
         n_resamples=int(n_resamples),
         per_source_fa_sources=tuple(per_source_fa_sources),
+        gate_rule=gate_rule,
+        suppressed_classes=suppressed,
     )
     cross_fit_res = {
         "available": bool(op_res["feasible"]),
@@ -1541,6 +1686,8 @@ def run_calibration(
         "chosen_t": op_res["chosen_t"],
         "chosen_thresholds": op_res["chosen_thresholds"],
         "grid": op_res["grid"],
+        "chosen_entry": op_res.get("chosen_entry"),
+        "suppressed_classes": suppressed,
     }
 
     thresholds_sha: str | None = None
@@ -1590,7 +1737,13 @@ def run_calibration(
         hashes=hashes,
         seed=int(seed),
         n_resamples=int(n_resamples),
+        gate_rule=gate_rule,
     )
+    go_no_go_calibrated["decision_classes"] = {
+        "suppressed": suppressed,
+        "rule": (f"non-deciding classes with < {suppress_min_positives} positive operating val_calib studies"
+                 if suppress_min_positives is not None else "none suppressed"),
+    }
     go_no_go_calibrated["auroc_gate"]["selection_metric"] = validated["selection_metric"]
     go_no_go_calibrated["source_auroc_diagnostics"] = build_source_auroc_diagnostics(all_studies, all_probs)
     go_no_go_calibrated["operating_sources"] = sorted(op_set) if op_set else "all"
@@ -1602,6 +1755,8 @@ def run_calibration(
         "seed": int(seed),
         "device": str(resolved_device),
         "operating_rule": OPERATING_RULE,
+        "gate_rule": gate_rule,
+        "suppressed_classes": suppressed,
         "t_grid": [float(t) for t in t_grid],
         "cross_fitted_grid": full_opt_res["grid"],
         "chosen_q": None,
@@ -1649,6 +1804,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Study 2: choose the operating point on these val_calib sources only (repeatable).")
     parser.add_argument("--per-source-fa", action="append", default=[],
                         help="Study 2: each of these sources must meet the false-alarm limit on its own (repeatable).")
+    parser.add_argument("--gate-rule", default="amendment01", choices=list(GATE_RULES),
+                        help="Study 3: test_aligned_v1 (see STUDY3_PREREG.md); default amendment01.")
+    parser.add_argument("--suppress-classes-below", type=int, default=None,
+                        help="Study 3: suppress non-deciding classes with fewer operating val_calib positives.")
     return parser.parse_args(argv)
 
 
@@ -1666,6 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             operating_sources=tuple(args.operating_source),
             per_source_fa_sources=tuple(args.per_source_fa),
+            gate_rule=args.gate_rule,
+            suppress_min_positives=args.suppress_classes_below,
         )
         return int(res["exit_code"])
     except Exception as exc:

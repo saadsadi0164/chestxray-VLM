@@ -8,7 +8,7 @@ This guide walks through training, validating, and (only if validation passes) t
 
 ---
 
-## Recommended Path (Study 2, `STUDY2_PREREG.md`): One Background Run, Two Cells
+## Recommended Path (Study 3, `STUDY3_PREREG.md`, the final study): One Background Run, Two Cells
 
 Use this instead of the live-session steps below. It runs on Kaggle's machine, so you can close the tab.
 Inputs: `chestxray-locked-testset`, `chestxray-v31-outputs`, and the public Kaggle dataset **NIH Chest X-rays**
@@ -60,9 +60,13 @@ echo "########## END (exit status $rc; test NOT run)  $(date -u)"
 ```
 
 Then **Save Version -> Save & Run All (Commit) -> Save**, stop any live session, close the tab. When the version
-is complete, send Claude the log from `STAGE=calibrate` onwards, plus `vision_calib/go_no_go_calibrated.json`
-and `vision_calib/calibration_report.json` from the version's Output. The one-time test runs only after
-Claude reviews a `PASS_VALIDATION`; it is decided on the 175 non-ChestX-Det studies (`STUDY2_PREREG.md`).
+is complete, download the version's Output (about 0.9 GB after cleanup: it keeps both checkpoints) and send Claude
+the folder, or at least: the log from `STAGE=calibrate` onwards, `vision_calib/go_no_go_calibrated.json`,
+`vision_calib/calibration_report.json`, `vision_calib/val_calib_probabilities.jsonl`,
+`vision_dataset/nih_test_twins.json`, `vision_dataset/val_twin_removed.json` and `vision_train/epoch_metrics.jsonl`.
+The gate is `test_aligned_v1`; every stage prints `[Timing]` and `[Disk]` lines. The one-time test runs only after
+Claude reviews a `PASS_VALIDATION` with the owner; it is decided on the 175 non-ChestX-Det studies
+(`STUDY3_PREREG.md`). Study 3 is final: a FAIL means the backup is not shipped and the test stays unscored.
 
 ---
 

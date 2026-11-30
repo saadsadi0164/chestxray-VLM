@@ -1064,6 +1064,8 @@ def load_chexpert_hf(
     streaming: bool = True,
     vision_cache: bool = False,
     u_ones: tuple[str, ...] = (),
+    defer_u_ones: bool = False,
+    fresh_after_patient: int | None = None,
 ) -> list[dict[str, Any]]:
     """
     Streams danjacobellis/chexpert with verified HuggingFace ClassLabel mapping:
@@ -1101,6 +1103,7 @@ def load_chexpert_hf(
         findings = []
         has_uncertain = False
         uncertain_set: set[str] = set()
+        u_one_labels: set[str] = set()
         for col in chex_cols:
             val = row.get(col)
             if val == 3 or str(val).strip() == "3":
@@ -1113,17 +1116,21 @@ def load_chexpert_hf(
             elif val == 1 or str(val).strip() == "1":
                 canon = canonicalize_label(col)
                 if canon and canon in u_ones_set:
-                    findings.append({"label": canon, "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"]})
+                    if defer_u_ones:
+                        u_one_labels.add(canon)  # resolved after the split: positive in train, uncertain in val
+                    else:
+                        findings.append({"label": canon, "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"]})
                     continue
                 has_uncertain = True
                 if canon:
                     uncertain_set.add(canon)
 
         no_finding = row.get("No Finding") == 3 or str(row.get("No Finding")).strip() == "3"
-        if not findings and (not no_finding or has_uncertain):
+        if not findings and not u_one_labels and (not no_finding or has_uncertain):
             continue
 
         pos_labels = {f["label"] for f in findings}
+        u_one_labels -= pos_labels
         uncertain_labels = sorted(uncertain_set - pos_labels)
 
         img_file = _save_resized_image(
@@ -1136,14 +1143,22 @@ def load_chexpert_hf(
         pat_match = re.search(r"patient\d+", raw_path, flags=re.IGNORECASE)
         group_id = f"chexpert_{pat_match.group(0).lower()}" if pat_match else f"chexpert_{idx:06d}"
 
-        records.append({
+        rec_out: dict[str, Any] = {
             "source": "CheXpert",
             "patient_id": group_id,
             "group_id": group_id,
             "image_path": img_file,
             "findings": findings,
             "uncertain_labels": uncertain_labels,
-        })
+        }
+        if defer_u_ones:
+            rec_out["u_one_labels"] = sorted(u_one_labels)
+        if fresh_after_patient is not None:
+            pnum = int(pat_match.group(0)[7:]) if pat_match else -1
+            if pnum < 0:
+                raise ValueError(f"CheXpert row {idx} has no patient number in its path: {raw_path!r}")
+            rec_out["val_cohort"] = "fresh" if pnum > int(fresh_after_patient) else "prior"
+        records.append(rec_out)
         if len(records) % 500 == 0:
             print(f"  [CheXpert] {len(records)} cached...", flush=True)
     print(f"[Loader] CheXpert (train): loaded {len(records)} frontal studies", flush=True)
@@ -1728,6 +1743,57 @@ def _source_family(source: Any) -> str:
     return "other"
 
 
+def _split_family(rec: dict[str, Any]) -> str:
+    """Split family: the source family, except Study 3's never-used CheXpert patients ("chexpert-fresh")."""
+    if rec.get("val_cohort") == "fresh":
+        return "chexpert-fresh"
+    return _source_family(rec.get("source"))
+
+
+def resolve_deferred_u_ones(
+    train_recs: list[dict[str, Any]], val_recs: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """
+    Study 3: CheXpert U-One labels (uncertain read as positive) are positives in TRAINING and uncertain (masked,
+    neither positive nor negative) in VALIDATION, so validation never scores an auto-labeler "maybe" as a finding.
+    A validation study whose only positives were U-Ones has no certain status (not normal, not certainly
+    abnormal) and is dropped from validation.
+    """
+    stats = {"train_u_one_findings": 0, "val_u_one_masked": 0, "val_dropped_u_one_only": 0}
+    for r in train_recs:
+        extra = [x for x in r.pop("u_one_labels", []) or [] if x not in {f["label"] for f in r["findings"]}]
+        for lbl in extra:
+            r["findings"] = list(r["findings"]) + [{"label": lbl, "zone": PATHOLOGY_ONTOLOGY[lbl]["default_zone"]}]
+        stats["train_u_one_findings"] += len(extra)
+    kept_val = []
+    for r in val_recs:
+        u = list(r.pop("u_one_labels", []) or [])
+        if u:
+            stats["val_u_one_masked"] += len(u)
+            r["uncertain_labels"] = sorted(set(r.get("uncertain_labels") or []) | set(u))
+            if not r["findings"]:
+                stats["val_dropped_u_one_only"] += 1
+                continue
+        kept_val.append(r)
+    return train_recs, kept_val, stats
+
+
+def assign_val_roles(val_recs: list[dict[str, Any]]) -> dict[str, int]:
+    """
+    Study 3: never-used CheXpert patients ("fresh") form the calibration/gate half of validation; CheXpert
+    patients from the Study 2 range ("prior") may only steer epoch selection. Other sources keep the hash split.
+    """
+    counts = Counter()
+    for r in val_recs:
+        cohort = r.get("val_cohort")
+        if cohort == "fresh":
+            r["val_role"] = "calib"
+        elif cohort == "prior":
+            r["val_role"] = "select"
+        counts[r.get("val_role", "hash")] += 1
+    return dict(counts)
+
+
 def split_records_by_group(
     records: list[dict[str, Any]],
     val_ratio: float = 0.10,
@@ -1752,8 +1818,8 @@ def split_records_by_group(
         return list(records), list(records)
 
     if source_val_ratio:
-        fam_of = {gid: _source_family(grouped[gid][0].get("source")) for gid in group_ids}
-        mixed = [gid for gid in group_ids if len({_source_family(r.get("source")) for r in grouped[gid]}) > 1]
+        fam_of = {gid: _split_family(grouped[gid][0]) for gid in group_ids}
+        mixed = [gid for gid in group_ids if len({_split_family(r) for r in grouped[gid]}) > 1]
         if mixed:
             raise ValueError(f"Patient groups span several sources, cannot split per source: {mixed[:3]}")
         val_gids = set()
@@ -2148,6 +2214,8 @@ def format_vlm_chat_sample(
     }
     if findings_span is not None:
         sample_out["findings_span"] = findings_span
+    if record.get("val_role") in ("select", "calib"):
+        sample_out["val_role"] = record["val_role"]
     if "unannotated_labels" in record:
         sample_out["unannotated_labels"] = sorted({str(lbl) for lbl in (record.get("unannotated_labels") or []) if str(lbl)})
     if "uncertain_labels" in record:
@@ -2283,6 +2351,11 @@ def main() -> None:
                         help="Study 2: per-source validation ratio, e.g. padchest=0.25 (repeatable).")
     parser.add_argument("--chexpert-u-ones", default="",
                         help="Study 2: comma-separated canonical labels whose CheXpert 'uncertain' counts as present.")
+    parser.add_argument("--defer-chexpert-u-ones", action="store_true",
+                        help="Study 3: U-Ones are positives in train but masked (uncertain) in validation.")
+    parser.add_argument("--chexpert-fresh-after-patient", type=int, default=None,
+                        help="Study 3: CheXpert patients numbered above this are 'fresh' (never used before): their "
+                             "split family is chexpert-fresh and their validation part is the calibration/gate half.")
     parser.add_argument("--max-chexpert", type=int, default=None,
                         help="Study 2: CheXpert cap (default: --max-per-source).")
     parser.add_argument("--siim-train-negatives", action="store_true",
@@ -2337,6 +2410,8 @@ def main() -> None:
         if args.chexpert_hf:
             records.extend(load_chexpert_hf(
                 u_ones=tuple(x.strip() for x in (args.chexpert_u_ones or "").split(",") if x.strip()),
+                defer_u_ones=bool(args.defer_chexpert_u_ones),
+                fresh_after_patient=args.chexpert_fresh_after_patient,
                 max_samples=args.max_chexpert if args.max_chexpert is not None else args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
@@ -2398,6 +2473,12 @@ def main() -> None:
         train_recs, val_recs = split_records_by_group(
             records, val_ratio=args.val_ratio, seed=args.seed, source_val_ratio=src_ratios or None
         )
+        train_recs, val_recs, u_stats = resolve_deferred_u_ones(train_recs, val_recs)
+        if args.defer_chexpert_u_ones:
+            print(f"[U-Ones] {u_stats}", flush=True)
+        if args.chexpert_fresh_after_patient is not None:
+            print(f"[Val roles] {assign_val_roles(val_recs)} (fresh CheXpert patients > "
+                  f"{args.chexpert_fresh_after_patient} -> calib; earlier CheXpert -> select)", flush=True)
         assert_zero_patient_leakage(train_recs, val_recs, excluded_ids=excluded_ids)
         raw_train_counts = Counter(f["label"] for r in train_recs for f in {x["label"]: x for x in r["findings"]}.values())
         train_recs = balance_records_against_normal_bias(

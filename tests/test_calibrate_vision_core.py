@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import execution.benchmark_baseline as benchmark_baseline
 from execution.calibrate_vision_core import (
+    DECIDING_FINDINGS,
     Q_GRID_SIZE,
     Q_MAX,
     Q_MIN,
@@ -1174,6 +1175,57 @@ class TestAmendment01OperatingRule(unittest.TestCase):
             self.assertEqual(gng["operating_sources"], [srcs[0]])
             self.assertEqual(gng["per_source_fa_sources"], [srcs[0]])
             self.assertEqual(sorted(gng["source_auroc_diagnostics"]["sources"]), srcs)  # diagnostics use all
+
+    def test_e2e_test_aligned_gate_cli(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            d = _build_fake_trainer_dir(root, val_select_auroc=0.92, make_separable=True)
+            out_dir = root / "out_ta"
+            with patch.object(socket.socket, "connect", side_effect=RuntimeError("Network blocked")):
+                rc = calibrate_main(["--train-output-dir", str(d["train_dir"]), "--out-dir", str(out_dir),
+                                     "--seed", "42", "--device", "cpu", "--gate-rule", "test_aligned_v1",
+                                     "--suppress-classes-below", "10"])
+            gng = json.loads((out_dir / "go_no_go_calibrated.json").read_text())
+            rep = json.loads((out_dir / "calibration_report.json").read_text())
+            self.assertIn(rc, (0, 1))
+            self.assertEqual(gng["gate_rule"], "test_aligned_v1")
+            self.assertEqual(rep["gate_rule"], "test_aligned_v1")
+            self.assertIs(gng["auroc_gate"]["binding"], False)
+            self.assertIs(gng["sensitivity_gate"]["binding"], False)
+            self.assertTrue(gng["test_aligned_gate"]["binding"])
+            self.assertEqual(gng["overall"] == "PASS_VALIDATION", gng["test_aligned_gate"]["status"] == "PASS")
+            sup = gng["decision_classes"]["suppressed"]
+            self.assertTrue(sup)  # the tiny fixture has rare classes
+            self.assertFalse(set(sup) & set(DECIDING_FINDINGS))
+            for e in rep["cross_fitted_grid"]:
+                self.assertIn("test_aligned", e)
+
+    def test_e2e_test_aligned_pass_path_writes_null_thresholds(self):
+        # Limits loosened so the tiny fixture is feasible: exercises the PASS path end to end.
+        import execution.calibrate_vision_core as cvc_mod
+        from execution.vision_inference import load_thresholds
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            d = _build_fake_trainer_dir(root, val_select_auroc=0.92, make_separable=True)
+            out_dir = root / "out_ta_pass"
+            with patch.object(cvc_mod, "TA_MIN_MACRO10", 0.0), patch.object(cvc_mod, "TA_MAX_FALSE_ALARM", 1.0), \
+                    patch.object(cvc_mod, "TA_MAX_NORMAL_BIAS", 1.0), patch.object(cvc_mod, "TA_MIN_FINDING_SUPPORT", 0), \
+                    patch.object(cvc_mod, "TA_MIN_NORMALS", {}), patch.object(cvc_mod, "TA_MIN_ABNORMALS", {}), \
+                    patch.object(cvc_mod, "TEST_NORMAL_MIX", {"__any__": 1}), \
+                    patch.object(cvc_mod, "TEST_ABNORMAL_MIX", {"__any__": 1}), \
+                    patch.object(socket.socket, "connect", side_effect=RuntimeError("Network blocked")):
+                orig = cvc_mod.canonical_source
+                with patch.object(cvc_mod, "canonical_source", lambda s: "__any__" if s is not None else orig(s)):
+                    res = cvc_mod.run_calibration(d["train_dir"], out_dir, seed=42, device="cpu",
+                                                  gate_rule="test_aligned_v1", suppress_min_positives=10)
+            gng = res["go_no_go_calibrated"]
+            self.assertEqual(gng["overall"], "PASS_VALIDATION", msg=json.dumps(gng.get("test_aligned_gate"))[:2000])
+            self.assertTrue((out_dir / "thresholds.json").is_file())
+            thr = load_thresholds(out_dir / "thresholds.json")  # the test stage's strict loader
+            sup = gng["decision_classes"]["suppressed"]
+            self.assertTrue(sup)
+            self.assertTrue(all(thr[c] is None for c in sup))
+            self.assertTrue(all(thr[c] is not None for c in DECIDING_FINDINGS))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

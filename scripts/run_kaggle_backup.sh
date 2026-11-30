@@ -30,6 +30,8 @@ export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-60}"
 # auto-detected below unless NIH_DIR is set.
 NIH_DIR="${NIH_DIR:-}"
 MIN_FREE_GB_DATA="${MIN_FREE_GB_DATA:-16}"
+# Study 3: free space needed after the build / before training (checkpoints + last_state.pt atomic save ~3 GB).
+MIN_FREE_GB_TRAIN="${MIN_FREE_GB_TRAIN:-5}"
 # Run deadline (Unix seconds) for one background run of every stage; see stage_train.
 RUN_DEADLINE_UNIX="${RUN_DEADLINE_UNIX:-}"
 POST_TRAIN_RESERVE_MIN="${POST_TRAIN_RESERVE_MIN:-60}"
@@ -37,13 +39,19 @@ TRAIN_FINALIZE_SLACK_MIN="${TRAIN_FINALIZE_SLACK_MIN:-15}"
 # Training must have at least this long, or it does not start (and the data build is cut off to leave it).
 MIN_TRAIN_MIN="${MIN_TRAIN_MIN:-180}"
 MIN_DATA_MIN="${MIN_DATA_MIN:-30}"
+# Study 3: CheXpert patients numbered above this were never used by Study 2 (it streamed patients 1-8024).
+CHEXPERT_FRESH_AFTER_PATIENT="${CHEXPERT_FRESH_AFTER_PATIENT:-8024}"
 
-# Backup training schedule (Study 2): Stage A 3 epochs, Stage B 4 epochs at backbone LR 1e-5,
-# ASL gamma_neg 2, epoch selection on source-stratified AUROC. Used by both smoke and train.
+# Backup training recipe (Study 3, directives/STUDY3_PREREG.md): Stage A 2 epochs, Stage B 4 epochs, top
+# backbone LR 2e-5 with layer-wise decay 0.75, EMA 0.999 of weights, mild non-flip augmentation, ASL gamma_neg 2,
+# epoch selection on source-stratified AUROC. Used by both smoke and train.
 BACKUP_TRAIN_ARGS=(
-  --stage-a-epochs 3
+  --stage-a-epochs 2
   --stage-b-epochs 4
-  --stage-b-backbone-lr 1e-5
+  --stage-b-backbone-lr 2e-5
+  --stage-b-llrd 0.75
+  --ema-decay 0.999
+  --augmentation mild
   --asl-gamma-neg 2
   --selection-metric source_stratified
 )
@@ -359,7 +367,11 @@ stage_data() {
     --images-dir "${RESOLVED_LOCKED_DIR}/test_images" \
     --heldout-patient-ids "${RESOLVED_LOCKED_DIR}/heldout_patient_ids.json" \
     --out-report "${excl_dir}/nih_test_twins.json" \
-    --out-exclusions "${excl_dir}/train_exclusion_patient_ids.json"
+    --out-exclusions "${excl_dir}/train_exclusion_patient_ids.json" \
+    --source-threshold chexpert=none \
+    --source-threshold padchest=none \
+    --source-threshold chestx-det=2 \
+    --source-threshold siim=6
   local f=""
   for f in nih_test_twins.json train_exclusion_patient_ids.json; do
     if [[ ! -s "${excl_dir}/${f}" ]]; then
@@ -406,11 +418,14 @@ stage_data() {
     --val-ratio 0.10 \
     --source-val-ratio padchest=0.25 \
     --source-val-ratio nih=0 \
+    --source-val-ratio chexpert-fresh=0.15 \
     --nih-root "${NIH_DIR}" \
     --max-nih 20000 \
-    --max-chexpert 25000 \
+    --max-chexpert 50000 \
     --max-padchest 10000 \
     --chexpert-u-ones Atelectasis,Edema \
+    --defer-chexpert-u-ones \
+    --chexpert-fresh-after-patient "${CHEXPERT_FRESH_AFTER_PATIENT}" \
     --img-cache-dir "${IMG_DIR}" \
     --out-dir "${DATA_DIR}" || build_rc=$?
   if [[ "${build_rc}" -eq 124 ]]; then
@@ -486,6 +501,8 @@ if exact > 0 or near > 0:
     return 1
   fi
 
+  du -sh "${IMG_DIR}" 2>/dev/null | awk '{print "[Disk] image cache " $1}' || true
+  check_free_disk_gb "${MIN_FREE_GB_TRAIN}"
   stage_preflight
 }
 
@@ -518,6 +535,7 @@ print(f"Projected full training run time: {sec / 3600.0:.2f} hours ({sec / 60.0:
 }
 
 stage_train() {
+  check_free_disk_gb "${MIN_FREE_GB_TRAIN}"
   echo "=== [STAGE=train] Full Vision Core Training (Limit: ${TRAIN_TIME_LIMIT}) ==="
   local train_args=(
     execution/train_vision_core.py
@@ -602,7 +620,9 @@ stage_calibrate() {
     --operating-source PadChest-GR \
     --operating-source SIIM \
     --per-source-fa CheXpert \
-    --per-source-fa PadChest-GR || calib_rc=$?
+    --per-source-fa PadChest-GR \
+    --gate-rule test_aligned_v1 \
+    --suppress-classes-below 10 || calib_rc=$?
 
   if [[ ! -f "${CALIB_DIR}/go_no_go_calibrated.json" ]]; then
     echo "ERROR: calibration produced no go_no_go_calibrated.json (exit code ${calib_rc})" >&2
@@ -627,6 +647,13 @@ sg = rep.get("sensitivity_gate", {})
 op = rep.get("operating_point", {})
 print("Calibration overall :", rep.get("overall"))
 print("Calibration status  :", rep.get("status"))
+ta = rep.get("test_aligned_gate")
+if ta:
+    ce = (ta.get("chosen_entry") or {}).get("test_aligned") or {}
+    print("Test-aligned gate   : %s (binding; FA_mix=%s NB_mix=%s macro10=%s)" % (
+        ta.get("status"), ce.get("false_alarm_test_mix"), ce.get("normal_bias_test_mix"), ce.get("macro_sensitivity_10")))
+    print("Suppressed classes  :", ta.get("suppressed_classes"))
+    print("(AUROC and 8-group sensitivity gates below are reported, not binding.)")
 print("AUROC gate          : %s (val_select=%s, val_calib=%s)" % (ag.get("status"), ag.get("val_select"), ag.get("val_calib")))
 if sg.get("reason"):
     print("Sensitivity gate    : %s (value=%s, reason=%s)" % (sg.get("status"), sg.get("value"), sg.get("reason")))
@@ -661,7 +688,7 @@ stage_test() {
     --train-output-dir "${TRAIN_DIR}" \
     --reports-dir "${RESOLVED_LOCKED_DIR}" \
     --hash-file directives/locked_testset_sha256.json \
-    --decision-rule directives/STUDY2_PREREG.md \
+    --decision-rule directives/STUDY3_PREREG.md \
     --v31-results "${RESOLVED_V31_JSON}" \
     --out-dir "${TEST_DIR}" \
     --deciding-exclude-source ChestX-Det \
@@ -682,7 +709,8 @@ print("DECISION:", dec.get("decision"))
 stage_cleanup() {
   echo "=== [STAGE=cleanup] Removing bulky intermediates so the saved Kaggle output stays small ==="
   local p=""
-  for p in "${IMG_DIR}" "${SMOKE_DIR}" "${TRAIN_DIR}/last_state.pt" "${TRAIN_DIR}/vision_core_last.pt"; do
+  # Study 3 keeps vision_core_last.pt (EMA weights of the final epoch) for later diagnosis; ~350 MB.
+  for p in "${IMG_DIR}" "${SMOKE_DIR}" "${TRAIN_DIR}/last_state.pt"; do
     if [[ -e "${p}" ]]; then
       rm -rf -- "${p}"
       echo "Removed ${p}"
@@ -788,4 +816,15 @@ mkdir -p "${LOG_DIR}"
 UTC_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 LOG_FILE="${LOG_DIR}/${STAGE}_${UTC_TS}.log"
 
-run_stage "${STAGE}" 2>&1 | tee -a "${LOG_FILE}"
+stage_footer() {
+  # Runs from an EXIT trap so `set -e` keeps aborting stages on the first failing command.
+  local rc="$1" t0="$2"
+  echo "[Timing] STAGE=${STAGE} finished in $(( ($(date +%s) - t0) / 60 )) min (exit code ${rc})"
+  df -h "${WORK}" 2>/dev/null | tail -1 | awk '{print "[Disk] used " $3 " of " $2 ", free " $4}' || true
+}
+
+(
+  STAGE_T0="$(date +%s)"
+  trap 'stage_footer "$?" "${STAGE_T0}"' EXIT
+  run_stage "${STAGE}"
+) 2>&1 | tee -a "${LOG_FILE}"

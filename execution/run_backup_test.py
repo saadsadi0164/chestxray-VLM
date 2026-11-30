@@ -357,6 +357,8 @@ def build_preregistration_record(
 # cases in the deciding set; the all-present-findings macro is reported as non-deciding.
 STUDY2_MIN_CLASS_SUPPORT = 5
 STUDY2_PREREG_FILENAME = "STUDY2_PREREG.md"
+# Study 3 decides on the same 175-study subset with the same rule (STUDY3_PREREG.md).
+SUBSET_PREREG_FILENAMES = (STUDY2_PREREG_FILENAME, "STUDY3_PREREG.md")
 
 
 def _exact_macro_sensitivity(summary: dict[str, Any], min_support: int = 1) -> float:
@@ -951,16 +953,17 @@ def run_backup_test(
         out_dir=out_dir,
     )
 
-    if Path(decision_rule).name == STUDY2_PREREG_FILENAME and (not deciding_exclude_sources or not deciding_ids_file):
+    rule_name = Path(decision_rule).name
+    if rule_name in SUBSET_PREREG_FILENAMES and (not deciding_exclude_sources or not deciding_ids_file):
         raise ValueError(
-            f"--decision-rule {STUDY2_PREREG_FILENAME} requires --deciding-exclude-source and --deciding-ids-file"
+            f"--decision-rule {rule_name} requires --deciding-exclude-source and --deciding-ids-file"
         )
     deciding_reg = None
     if deciding_exclude_sources:
-        if Path(decision_rule).name != STUDY2_PREREG_FILENAME:
+        if rule_name not in SUBSET_PREREG_FILENAMES:
             raise ValueError(
-                f"A deciding subset (--deciding-exclude-source) requires --decision-rule {STUDY2_PREREG_FILENAME}, "
-                f"got {decision_rule}"
+                f"A deciding subset (--deciding-exclude-source) requires --decision-rule one of "
+                f"{SUBSET_PREREG_FILENAMES}, got {decision_rule}"
             )
         deciding_reg = verify_deciding_ids_file(
             validated["manifest_studies"], deciding_exclude_sources, deciding_ids_file
@@ -1042,6 +1045,8 @@ def run_backup_test(
     decision_payload = evaluate_decision(
         v31_payload, backup_payload, hashes=validated["hashes"], deciding_exclude_sources=deciding_exclude_sources
     )
+    if deciding_exclude_sources:
+        decision_payload["decision_rule"] = rule_name
     atomic_write_json(out_p / "decision.json", decision_payload)
 
     md_text = format_backup_vs_v31_markdown(v31_payload, backup_payload, decision_payload)

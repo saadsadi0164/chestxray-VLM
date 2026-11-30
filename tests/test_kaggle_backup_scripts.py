@@ -107,7 +107,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
             "V31_JSON": str(root / "v31_input" / "v3_test.json"),
             "PYTHON_BIN": str(py_bin),
             "NIH_DIR": str(root / "nih_input"),
-            "MIN_FREE_GB_DATA": "0",
+            "MIN_FREE_GB_DATA": "0", "MIN_FREE_GB_TRAIN": "0",
         })
         (root / "nih_input").mkdir(parents=True, exist_ok=True)
         return env
@@ -159,10 +159,12 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(build_args[build_args.index("--max-oversample-factor") + 1], "5")
             # Study 2 (STUDY2_PREREG.md): scaled data; PadChest cap raised (replaces the v3.1 value 1500).
             self.assertEqual([build_args[k + 1] for k, a in enumerate(build_args) if a == "--source-val-ratio"],
-                             ["padchest=0.25", "nih=0"])
+                             ["padchest=0.25", "nih=0", "chexpert-fresh=0.15"])
+            # Study 3: CheXpert 50k, U-Ones masked in validation, fresh patients (> 8024) as the gate slice.
             study2 = {"--val-ratio": "0.10", "--nih-root": env["NIH_DIR"],
-                      "--max-nih": "20000", "--max-chexpert": "25000", "--max-padchest": "10000",
-                      "--chexpert-u-ones": "Atelectasis,Edema"}
+                      "--max-nih": "20000", "--max-chexpert": "50000", "--max-padchest": "10000",
+                      "--chexpert-u-ones": "Atelectasis,Edema", "--chexpert-fresh-after-patient": "8024"}
+            self.assertEqual(build_args.count("--defer-chexpert-u-ones"), 1)
             for flag, val in study2.items():
                 self.assertEqual(build_args.count(flag), 1, msg=flag)
                 self.assertEqual(build_args[build_args.index(flag) + 1], val, msg=flag)
@@ -206,6 +208,8 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(tw[tw.index("--images-dir") + 1], str(locked / "test_images"))
             self.assertEqual(tw[tw.index("--heldout-patient-ids") + 1], str(locked / "heldout_patient_ids.json"))
             self.assertLess(calls.index(tw), calls.index(build_calls[0]))
+            self.assertEqual([tw[k + 1] for k, a in enumerate(tw) if a == "--source-threshold"],
+                             ["chexpert=none", "padchest=none", "chestx-det=2", "siim=6"])
             for name in ("nih_test_twins.json", "train_exclusion_patient_ids.json"):
                 self.assertTrue((Path(env["DATA_DIR"]) / name).is_file(), msg=name)
 
@@ -359,7 +363,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
                 "--train-output-dir": env["TRAIN_DIR"],
                 "--reports-dir": str(locked),
                 "--hash-file": "directives/locked_testset_sha256.json",
-                "--decision-rule": "directives/STUDY2_PREREG.md",
+                "--decision-rule": "directives/STUDY3_PREREG.md",
                 "--v31-results": str(v31_path),
                 "--out-dir": env["TEST_DIR"],
             }
@@ -726,7 +730,8 @@ exit 0
 
 
     def test_11_smoke_and_train_pass_amendment01_schedule(self) -> None:
-        expected = ["--stage-a-epochs", "3", "--stage-b-epochs", "4", "--stage-b-backbone-lr", "1e-5",
+        expected = ["--stage-a-epochs", "2", "--stage-b-epochs", "4", "--stage-b-backbone-lr", "2e-5",
+                    "--stage-b-llrd", "0.75", "--ema-decay", "0.999", "--augmentation", "mild",
                     "--asl-gamma-neg", "2", "--selection-metric", "source_stratified"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -794,6 +799,8 @@ exec {real_py} "$@"
             self.assertEqual([cal[i + 1] for i, a in enumerate(cal) if a == "--operating-source"],
                              ["CheXpert", "PadChest-GR", "SIIM"])
             self.assertEqual([cal[i + 1] for i, a in enumerate(cal) if a == "--per-source-fa"], ["CheXpert", "PadChest-GR"])
+            self.assertEqual(cal[cal.index("--gate-rule") + 1], "test_aligned_v1")
+            self.assertEqual(cal[cal.index("--suppress-classes-below") + 1], "10")
             v31 = Path(env["V31_JSON"])
             v31.parent.mkdir(parents=True)
             v31.write_text("{}", encoding="utf-8")
@@ -801,9 +808,9 @@ exec {real_py} "$@"
             self._run_stage("test", env)
             tst = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/run_backup_test.py"][0]
             self.assertEqual(tst[tst.index("--deciding-exclude-source") + 1], "ChestX-Det")
-            self.assertEqual(tst[tst.index("--decision-rule") + 1], "directives/STUDY2_PREREG.md")
+            self.assertEqual(tst[tst.index("--decision-rule") + 1], "directives/STUDY3_PREREG.md")
             self.assertEqual(tst[tst.index("--deciding-ids-file") + 1], "directives/study2_deciding_ids.json")
-            self.assertTrue((REPO_ROOT / "directives" / "STUDY2_PREREG.md").is_file())
+            self.assertTrue((REPO_ROOT / "directives" / "STUDY3_PREREG.md").is_file())
             # cleanup removes bulky intermediates only
             img = Path(env["IMG_DIR"]); img.mkdir(parents=True); (img / "a.png").write_bytes(b"x")
             tr = Path(env["TRAIN_DIR"]); tr.mkdir(parents=True)
@@ -812,7 +819,8 @@ exec {real_py} "$@"
             res = self._run_stage("cleanup", env)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertFalse(img.exists())
-            self.assertEqual(sorted(p.name for p in tr.iterdir()), ["go_no_go.json", "vision_core.pt"])
+            # Study 3 keeps vision_core_last.pt for diagnosis; only last_state.pt is removed.
+            self.assertEqual(sorted(p.name for p in tr.iterdir()), ["go_no_go.json", "vision_core.pt", "vision_core_last.pt"])
             self.assertTrue((cdir / "go_no_go_calibrated.json").exists())
 
     def test_15_data_stage_fails_closed_without_nih_or_disk(self) -> None:
@@ -956,6 +964,19 @@ exit 0
             self.assertIn("validation-twin check did not write", res.stdout + res.stderr)
             calls = self._read_recorded_calls(call_log)
             self.assertFalse(any(c and c[0] == "-c" and "validate_and_split_inputs" in c[1] for c in calls))
+
+    def test_20_train_refuses_without_disk_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            env = self._base_env(root, fake_py)
+            env["MIN_FREE_GB_TRAIN"] = "999999"
+            res = self._run_stage("train", env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("need at least 999999 GB free", res.stdout + res.stderr)
+            self.assertFalse(any(c and c[0] == "execution/train_vision_core.py"
+                                 for c in self._read_recorded_calls(call_log)))
 
 
 if __name__ == "__main__":

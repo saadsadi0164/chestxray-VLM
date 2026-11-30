@@ -69,6 +69,10 @@ GRAD_CLIP_NORM = 1.0
 ASL_GAMMA_NEG = 4.0
 SELECTION_METRIC = "pooled"
 SELECTION_METRICS = ("pooled", "source_stratified")
+# Study 3 recipe knobs (defaults = off, reproducing Study 2 exactly).
+EMA_DECAY = 0.0  # 0 = no EMA; else weights are evaluated and saved as an exponential moving average
+STAGE_B_LLRD = 1.0  # layer-wise LR decay across unfrozen backbone blocks (1.0 = one LR for all blocks)
+TRAIN_AUGMENTATION = "v31"  # "v31" (downscale-and-back etc.) or "mild" (see vision_data._augment_cxr_mild)
 
 _SCHEDULE_DEFAULTS = {
     "STAGE_A_EPOCHS": STAGE_A_EPOCHS,
@@ -76,6 +80,9 @@ _SCHEDULE_DEFAULTS = {
     "STAGE_B_BACKBONE_LR": STAGE_B_BACKBONE_LR,
     "ASL_GAMMA_NEG": ASL_GAMMA_NEG,
     "SELECTION_METRIC": SELECTION_METRIC,
+    "EMA_DECAY": EMA_DECAY,
+    "STAGE_B_LLRD": STAGE_B_LLRD,
+    "TRAIN_AUGMENTATION": TRAIN_AUGMENTATION,
 }
 
 
@@ -85,12 +92,27 @@ def configure_schedule(
     stage_b_backbone_lr: float | None = None,
     asl_gamma_neg: float | None = None,
     selection_metric: str | None = None,
+    ema_decay: float | None = None,
+    stage_b_llrd: float | None = None,
+    augmentation: str | None = None,
 ) -> dict[str, Any]:
     """
     Sets the overridable training constants for this process (None keeps the default) and
     returns the effective values. Always starts from the original defaults, so calls never stack.
     """
     global STAGE_A_EPOCHS, STAGE_B_EPOCHS, TOTAL_EPOCHS, STAGE_B_BACKBONE_LR, ASL_GAMMA_NEG, SELECTION_METRIC
+    global EMA_DECAY, STAGE_B_LLRD, TRAIN_AUGMENTATION
+    from execution.vision_data import TRAIN_AUGMENTATIONS
+
+    ema = float(_SCHEDULE_DEFAULTS["EMA_DECAY"] if ema_decay is None else ema_decay)
+    llrd = float(_SCHEDULE_DEFAULTS["STAGE_B_LLRD"] if stage_b_llrd is None else stage_b_llrd)
+    aug = str(_SCHEDULE_DEFAULTS["TRAIN_AUGMENTATION"] if augmentation is None else augmentation)
+    if not (math.isfinite(ema) and (ema == 0.0 or 0.9 <= ema < 1.0)):
+        raise ValueError(f"ema_decay must be 0 (off) or in [0.9, 1), got {ema}")
+    if not (math.isfinite(llrd) and 0.5 <= llrd <= 1.0):
+        raise ValueError(f"stage_b_llrd must be in [0.5, 1], got {llrd}")
+    if aug not in TRAIN_AUGMENTATIONS:
+        raise ValueError(f"augmentation must be one of {TRAIN_AUGMENTATIONS}, got {aug!r}")
     a = int(_SCHEDULE_DEFAULTS["STAGE_A_EPOCHS"] if stage_a_epochs is None else stage_a_epochs)
     b = int(_SCHEDULE_DEFAULTS["STAGE_B_EPOCHS"] if stage_b_epochs is None else stage_b_epochs)
     lr = float(_SCHEDULE_DEFAULTS["STAGE_B_BACKBONE_LR"] if stage_b_backbone_lr is None else stage_b_backbone_lr)
@@ -106,13 +128,63 @@ def configure_schedule(
         raise ValueError(f"selection_metric must be one of {SELECTION_METRICS}, got {sm!r}")
     STAGE_A_EPOCHS, STAGE_B_EPOCHS, TOTAL_EPOCHS = a, b, a + b
     STAGE_B_BACKBONE_LR, ASL_GAMMA_NEG, SELECTION_METRIC = lr, g, sm
+    EMA_DECAY, STAGE_B_LLRD, TRAIN_AUGMENTATION = ema, llrd, aug
     return {
         "stage_a_epochs": a,
         "stage_b_epochs": b,
         "stage_b_backbone_lr": lr,
         "asl_gamma_neg": g,
         "selection_metric": sm,
+        "ema_decay": ema,
+        "stage_b_llrd": llrd,
+        "augmentation": aug,
     }
+
+
+class WeightEma:
+    """
+    Exponential moving average of every floating-point model tensor (parameters and buffers), with the usual
+    warm-up `decay_t = min(decay, (1 + n) / (10 + n))`. `applied(model)` temporarily swaps the averaged weights in
+    (for validation and checkpoint saving) and restores the training weights afterwards.
+    """
+
+    def __init__(self, model: torch.nn.Module, decay: float) -> None:
+        self.decay = float(decay)
+        self.updates = 0
+        self.shadow = {k: v.detach().clone().float() for k, v in model.state_dict().items()
+                       if v.dtype.is_floating_point}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        sd = model.state_dict()
+        for k, sh in self.shadow.items():
+            sh.mul_(d).add_(sd[k].detach().float(), alpha=1.0 - d)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"decay": self.decay, "updates": self.updates, "shadow": {k: v.cpu() for k, v in self.shadow.items()}}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if float(state["decay"]) != self.decay or set(state["shadow"]) != set(self.shadow):
+            raise ValueError("EMA state does not match this model/configuration")
+        self.updates = int(state["updates"])
+        for k, v in state["shadow"].items():
+            self.shadow[k].copy_(v.to(self.shadow[k].device))
+
+    @contextlib.contextmanager
+    def applied(self, model: torch.nn.Module):
+        sd = model.state_dict()
+        backup = {k: sd[k].detach().clone() for k in self.shadow}
+        with torch.no_grad():
+            for k, sh in self.shadow.items():
+                sd[k].copy_(sh.to(sd[k].dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for k, b in backup.items():
+                    sd[k].copy_(b)
 MAX_NON_FINITE_LOSS_EVENTS = 2
 MAX_NON_FINITE_GRAD_EVENTS = 3
 MAX_CONSECUTIVE_OVERFLOW_SKIPS = 20
@@ -318,14 +390,35 @@ def build_stage_b_optimizer(model: RadDinoVisionCore) -> torch.optim.AdamW:
             heads_decay.append(p)
 
     param_groups: list[dict[str, Any]] = []
-    if backbone_decay:
-        param_groups.append(
-            {"params": backbone_decay, "lr": STAGE_B_BACKBONE_LR, "weight_decay": WEIGHT_DECAY, "group_name": "backbone_decay"}
-        )
-    if backbone_no_decay:
-        param_groups.append(
-            {"params": backbone_no_decay, "lr": STAGE_B_BACKBONE_LR, "weight_decay": 0.0, "group_name": "backbone_no_decay"}
-        )
+    if STAGE_B_LLRD != 1.0:
+        # Study 3: layer-wise LR decay. Block i of N gets lr * llrd ** (N - 1 - i); non-block backbone
+        # parameters (final LayerNorm) keep the top LR.
+        import re as _re
+
+        n_blocks = len(model.backbone.encoder.layer)
+        groups: dict[tuple[str, bool], list[torch.nn.Parameter]] = {}
+        for name, p in model.backbone.named_parameters():
+            if not p.requires_grad:
+                continue
+            m = _re.search(r"encoder\.layer\.(\d+)\.", name)
+            tag = f"L{int(m.group(1)):02d}" if m else "top"
+            groups.setdefault((tag, _is_no_decay_param(name, p)), []).append(p)
+        for (tag, no_decay), params in sorted(groups.items()):
+            depth = (n_blocks - 1 - int(tag[1:])) if tag != "top" else 0
+            param_groups.append({
+                "params": params, "lr": STAGE_B_BACKBONE_LR * (STAGE_B_LLRD ** depth),
+                "weight_decay": 0.0 if no_decay else WEIGHT_DECAY,
+                "group_name": f"backbone_{'no_decay' if no_decay else 'decay'}_{tag}",
+            })
+    else:
+        if backbone_decay:
+            param_groups.append(
+                {"params": backbone_decay, "lr": STAGE_B_BACKBONE_LR, "weight_decay": WEIGHT_DECAY, "group_name": "backbone_decay"}
+            )
+        if backbone_no_decay:
+            param_groups.append(
+                {"params": backbone_no_decay, "lr": STAGE_B_BACKBONE_LR, "weight_decay": 0.0, "group_name": "backbone_no_decay"}
+            )
     if heads_decay:
         param_groups.append(
             {"params": heads_decay, "lr": STAGE_B_HEADS_LR, "weight_decay": WEIGHT_DECAY, "group_name": "heads_decay"}
@@ -760,6 +853,9 @@ def _make_config_signature(
         "grad_clip": GRAD_CLIP_NORM,
         "asl_gamma_neg": ASL_GAMMA_NEG,
         "selection_metric": SELECTION_METRIC,
+        "ema_decay": EMA_DECAY,
+        "stage_b_llrd": STAGE_B_LLRD,
+        "augmentation": TRAIN_AUGMENTATION,
         "backbone_id": str(backbone_id),
         "backbone_revision": str(backbone_revision) if backbone_revision is not None else None,
         "dropout_p": float(dropout_p),
@@ -900,6 +996,7 @@ def run_training(
         num_workers=int(num_workers),
         seed=int(seed),
         generator=dl_generator,
+        augmentation=TRAIN_AUGMENTATION,
     )
 
     if dry_run_steps is not None:
@@ -945,6 +1042,8 @@ def run_training(
     resumed_stage_b_sched_state: dict[str, Any] | None = None
     resumed_stage_a_opt_state: dict[str, Any] | None = None
     active_stage = "A"
+    ema = WeightEma(model, EMA_DECAY) if EMA_DECAY > 0 else None
+    ema_ctx = (lambda: ema.applied(model)) if ema is not None else contextlib.nullcontext
 
     if resume:
         saved = torch.load(out_dir / "last_state.pt", map_location="cpu", weights_only=False)
@@ -977,6 +1076,10 @@ def run_training(
 
         if effective_scaler is not None and saved.get("scaler_state_dict") is not None:
             effective_scaler.load_state_dict(saved["scaler_state_dict"])
+        if ema is not None:
+            if saved.get("ema_state") is None:
+                raise ValueError("Cannot --resume: EMA is on but last_state.pt has no EMA state")
+            ema.load_state_dict(saved["ema_state"])
 
         if active_stage == "A" and start_epoch < STAGE_A_EPOCHS:
             resumed_stage_a_opt_state = saved.get("optimizer_state_dict")
@@ -1102,6 +1205,8 @@ def run_training(
                     )
                 continue
 
+            if ema is not None and res.get("stepped"):
+                ema.update(model)
             if res.get("loss") is not None:
                 epoch_losses.append(float(res["loss"]))
 
@@ -1121,25 +1226,27 @@ def run_training(
                 _write_jsonl_atomic(step_logs, out_dir / "train_vision_core_log.jsonl")
 
         # Validation on val_select only; restores exact Stage A backbone.eval() rule afterwards.
-        val_logits = _collect_val_logits(model, val_loader, resolved_device)
-        val_eval = evaluate_val_select(
-            val_select_records, val_logits, group_counts=group_counts, selection_metric=SELECTION_METRIC
-        )
+        # With EMA, the averaged weights are validated and saved (training weights restored afterwards).
+        with ema_ctx():
+            val_logits = _collect_val_logits(model, val_loader, resolved_device)
+            val_eval = evaluate_val_select(
+                val_select_records, val_logits, group_counts=group_counts, selection_metric=SELECTION_METRIC
+            )
+            sel_score = float(val_eval["selection_score"])
+            is_best = sel_score > best_score  # strictly higher; ties keep earlier epoch
+            if is_best:
+                best_score = sel_score
+                best_epoch = epoch
+                best_raw_logits = val_logits.clone()
+                best_eval = copy.deepcopy(val_eval)
+                _save_vision_core_atomic(model, out_dir / "vision_core.pt")
+            _save_vision_core_atomic(model, out_dir / "vision_core_last.pt")
+        (out_dir / "epoch_val_logits").mkdir(exist_ok=True)
+        _atomic_torch_save(val_logits, out_dir / "epoch_val_logits" / f"epoch_{epoch:02d}.pt")
 
         # Ensure Stage A keeps backbone.eval() immediately after validation.
         if stage == "A":
             _enter_stage_train_mode(model, "A")
-
-        sel_score = float(val_eval["selection_score"])
-        is_best = sel_score > best_score  # strictly higher; ties keep earlier epoch
-        if is_best:
-            best_score = sel_score
-            best_epoch = epoch
-            best_raw_logits = val_logits.clone()
-            best_eval = copy.deepcopy(val_eval)
-            _save_vision_core_atomic(model, out_dir / "vision_core.pt")
-
-        _save_vision_core_atomic(model, out_dir / "vision_core_last.pt")
 
         epoch_record = {
             "epoch": epoch,
@@ -1162,6 +1269,7 @@ def run_training(
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
             "scaler_state_dict": effective_scaler.state_dict() if effective_scaler is not None else None,
+            "ema_state": ema.state_dict() if ema is not None else None,
             "stage": stage,
             "next_epoch": next_epoch,
             "best_score": best_score,
@@ -1254,6 +1362,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--asl-gamma-neg", type=float, default=None, help="ASL gamma_neg (default 4)")
     parser.add_argument("--selection-metric", default=None, choices=list(SELECTION_METRICS),
                         help="Epoch-selection AUROC: pooled (default) or source_stratified")
+    parser.add_argument("--ema-decay", type=float, default=None, help="EMA of weights (default 0 = off)")
+    parser.add_argument("--stage-b-llrd", type=float, default=None, help="Layer-wise LR decay in Stage B (default 1)")
+    parser.add_argument("--augmentation", default=None, choices=["v31", "mild"], help="Training augmentation")
     parser.add_argument("--deadline-unix", type=float, default=None,
                         help="Finalize on the best completed epoch rather than start an epoch that would end after "
                              "this Unix time (seconds).")
@@ -1273,6 +1384,9 @@ def main(argv: list[str] | None = None) -> int:
             stage_b_backbone_lr=args.stage_b_backbone_lr,
             asl_gamma_neg=args.asl_gamma_neg,
             selection_metric=args.selection_metric,
+            ema_decay=args.ema_decay,
+            stage_b_llrd=args.stage_b_llrd,
+            augmentation=args.augmentation,
         )
         LOGGER.info("Effective schedule: %s", effective)
         res = run_training(
