@@ -184,3 +184,21 @@ class TestInferenceV3(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestAdapterComparison(unittest.TestCase):
+    def test_scoring_counts_only_verified_hallucinations(self):
+        from execution.compare_adapters import candidate_wins, score_study, summarize
+
+        rec = {"image_path": "x.jpg", "label_scope": ["Pneumothorax", "Effusion"],
+               "findings": [{"label": "Effusion", "zone": "left costophrenic angle and lower pleural space", "grounded": True}]}
+        row = format_vlm_chat_sample_v3(rec, mode="pure")
+        row.pop("label_scope")  # exercise the recovery path used for already-built JSONL
+        good = row["messages"][2]["content"][0]["text"]
+        s_good = score_study(good, row)
+        self.assertEqual((s_good["tp"], s_good["fn"], s_good["fp"]), (1, 0, 0))
+        # Pneumothorax is verified absent -> hallucination; cardiomegaly was never labelled -> not counted
+        s_bad = score_study("There is a large right pneumothorax and cardiomegaly.", row)
+        self.assertEqual((s_bad["tp"], s_bad["fn"], s_bad["fp"]), (0, 1, 1))
+        self.assertTrue(candidate_wins(summarize([s_bad]), summarize([s_good])))
+        self.assertFalse(candidate_wins(summarize([s_good]), summarize([s_bad])))

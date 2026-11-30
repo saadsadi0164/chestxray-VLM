@@ -790,6 +790,32 @@ def _dedup_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(deduped.values(), key=lambda x: x["urgency"])
 
 
+_V3_NEGATIVE_CLASSES: dict[str, set[str]] = {
+    "No support devices are visible.": {"Support Devices"},
+    "No focal consolidation.": {"Consolidation"},
+    "No pulmonary nodule or mass.": {"Nodule", "Mass"},
+    "No pulmonary edema.": {"Edema"},
+    "No pneumothorax.": {"Pneumothorax"},
+    "No pleural effusion.": {"Effusion"},
+    "Normal cardiac size.": {"Cardiomegaly"},
+    "No acute fracture is visible.": {"Fracture"},
+}
+
+
+def verified_absent_from_target(text: str, unsupervised_spans: list[list[int]] | None) -> set[str]:
+    """Recovers the label-verified absent classes of a v3 sample from its supervised negative phrases."""
+    spans = unsupervised_spans or []
+    absent: set[str] = set()
+    for phrase, classes in _V3_NEGATIVE_CLASSES.items():
+        start = text.find(phrase)
+        while start != -1:
+            end = start + len(phrase)
+            if not any(a < end and b > start for a, b in spans):
+                absent |= classes
+            start = text.find(phrase, end)
+    return absent
+
+
 def build_rulebook_target_v3(
     record: dict[str, Any],
     rejected_cad: list[tuple[str, str]] | None = None,
@@ -2012,6 +2038,7 @@ def format_vlm_chat_sample_v3(
         "findings": [{"label": f["label"], "zone": f.get("zone"), "grounded": bool(f.get("grounded", True))} for f in findings],
         "non_diagnostic": bool(record.get("non_diagnostic")),
         "demographics": record.get("demographics") or {},
+        "label_scope": record.get("label_scope"),
         "mode": mode,
         "rejection_subtype": subtype,
         "cad_conditioned": mode != "pure",
