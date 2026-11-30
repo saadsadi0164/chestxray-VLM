@@ -86,6 +86,8 @@ rules below. Select it with `STUDY=4` in `scripts/run_kaggle_backup.sh` (default
   raised listed-finding precision from 0.48 to 0.56 but cut the 10-finding macro from 0.711 to 0.637 and the
   estimated pass probability from 0.78 to 0.64 (most of the "false" listings it removed were enlarged
   cardiomediastinum, whose validation labels under-count it compared with radiologists).
+- Owner decision (2026-11-30): keep the F1 balance without a hard precision floor; precision is reported and
+  reviewed, not deciding.
 
 Kaggle inputs: ChestX-Det = `mathurinache/chestxdetdataset` (CC BY-NC-SA 4.0); FISABIO labels = competition
 `siim-covid19-detection`, images = `xhlulu/siim-covid19-resized-to-512px-png`; SIIM = `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (rehosted with SIIM/ACR
