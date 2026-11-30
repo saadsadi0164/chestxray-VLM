@@ -1,0 +1,149 @@
+"""Study 4 rules (directives/STUDY4_PREREG.md): Rule 1 report parents, Rule 2 ECM parent label, recalibration."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from execution import two_stage as ts
+from execution.build_rulebook_dataset import apply_parent_ecm
+from execution.calibrate_vision_core import DECIDING_FINDINGS, FINDING_CLASSES
+from execution.report_parents import add_report_parents
+from execution.vision_inference import _validate_any_thresholds, select_reported_classes
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def _rec(findings, unc=()):
+    return {"findings": [{"label": f, "zone": None} for f in findings], "uncertain_labels": list(unc)}
+
+
+class TestRule2ParentLabel(unittest.TestCase):
+    def test_parent_label_added_uncertain_kept_uncertain(self):
+        recs = [_rec(["Cardiomegaly"]), _rec([], ["Cardiomegaly"]), _rec(["Cardiomegaly", "Enlarged Cardiomediastinum"]),
+                _rec(["Cardiomegaly"], ["Enlarged Cardiomediastinum"]), _rec(["Edema"])]
+        stats = apply_parent_ecm(recs)
+        labels = [{f["label"] for f in r["findings"]} for r in recs]
+        self.assertEqual(labels[0], {"Cardiomegaly", "Enlarged Cardiomediastinum"})
+        self.assertEqual(labels[1], set())  # uncertain child never makes a positive parent
+        self.assertEqual(recs[1]["uncertain_labels"], ["Cardiomegaly", "Enlarged Cardiomediastinum"])
+        self.assertEqual(labels[2], {"Cardiomegaly", "Enlarged Cardiomediastinum"})
+        self.assertEqual(recs[3]["uncertain_labels"], [])  # now certain positive
+        self.assertEqual(labels[4], {"Edema"})
+        self.assertEqual(stats, {"parent_added": 2, "parent_uncertain_added": 1})
+        # Normal studies stay normal: the rule never creates findings from nothing.
+        normal = [_rec([])]
+        apply_parent_ecm(normal)
+        self.assertEqual(normal[0]["findings"], [])
+
+
+class TestRule1ReportParents(unittest.TestCase):
+    def test_parents_added_only_to_reported_children(self):
+        self.assertEqual(add_report_parents(["Cardiomegaly"]), ["Cardiomegaly", "Enlarged Cardiomediastinum"])
+        self.assertEqual(add_report_parents(["Atelectasis", "Effusion"]), ["Atelectasis", "Effusion", "Lung Opacity"])
+        self.assertEqual(add_report_parents([]), [])
+        self.assertEqual(add_report_parents(["Effusion"]), ["Effusion"])
+        gate = {c: 0.5 for c in FINDING_CLASSES}
+        gate["Lung Opacity"] = None  # suppressed parent is never listed
+        self.assertEqual(add_report_parents(["Edema"], gate), ["Edema"])
+
+    def test_inference_and_calibration_apply_the_same_rule(self):
+        gate = {c: 0.9 for c in FINDING_CLASSES}
+        finding = {c: 0.5 for c in FINDING_CLASSES}
+        p = {c: 0.1 for c in FINDING_CLASSES}
+        p["Cardiomegaly"] = 0.95
+        flat = [p[c] for c in FINDING_CLASSES]
+        for rule, expect in (("two_stage_f1_v1", ["Cardiomegaly"]),
+                             ("two_stage_f1_parent_v1", ["Cardiomegaly", "Enlarged Cardiomediastinum"])):
+            thr = _validate_any_thresholds({"rule": rule, "gate": gate, "finding": finding})
+            self.assertEqual(select_reported_classes(p, thr), expect)
+            self.assertEqual(ts.two_stage_labels(flat, gate, finding, parents=rule.endswith("parent_v1")), expect)
+        p["Cardiomegaly"] = 0.6  # gate not crossed: still normal, no parents
+        thr = _validate_any_thresholds({"rule": "two_stage_f1_parent_v1", "gate": gate, "finding": finding})
+        self.assertEqual(select_reported_classes(p, thr), [])
+        with self.assertRaises(ValueError):
+            _validate_any_thresholds({"rule": "two_stage_f1_parent_v2", "gate": gate, "finding": finding})
+
+
+class TestCrossfitWithParents(unittest.TestCase):
+    def test_parents_raise_ecm_sensitivity_and_leave_false_alarm_unchanged(self):
+        rng = np.random.default_rng(0)
+        studies, rows, k = [], [], 0
+
+        def add(src, gt, strong=()):
+            nonlocal k
+            studies.append({"study_id": f"s{k}", "patient_key": f"{src}_{k}", "patient_id": f"{src}_{k}", "source": src,
+                            "image_path": "x", "gt_findings": list(gt),
+                            "gt_is_normal": not gt, "gt_zones": []})
+            k += 1
+            p = rng.uniform(0.01, 0.05, len(FINDING_CLASSES))
+            for f in strong:
+                p[FINDING_CLASSES.index(f)] = 0.95
+            rows.append(p)
+        for _ in range(240):
+            add("CheXpert", [])
+        for _ in range(130):
+            add("PadChest-GR", [])
+        for f in DECIDING_FINDINGS:
+            for _ in range(14):
+                add("CheXpert", [f], strong=[f])
+        for _ in range(30):  # test convention: enlarged heart labelled as both; the model only sees the heart
+            add("CheXpert", ["Cardiomegaly", "Enlarged Cardiomediastinum"], strong=["Cardiomegaly"])
+        for _ in range(15):
+            add("PadChest-GR", ["Effusion"], strong=["Effusion"])
+            add("SIIM", ["Pneumothorax"], strong=["Pneumothorax"])
+        P = np.vstack(rows)
+        base = ts.select_two_stage_crossfit(studies, P, t_grid=[3.0])
+        par = ts.select_two_stage_crossfit(studies, P, t_grid=[3.0], report_rule="two_stage_f1_parent_v1")
+        self.assertEqual(par["report_rule"], "two_stage_f1_parent_v1")
+        b, q = base["grid"][0]["test_aligned"], par["grid"][0]["test_aligned"]
+        self.assertGreater(q["macro_sensitivity_10"], b["macro_sensitivity_10"])
+        self.assertEqual(q["false_alarm_test_mix"], b["false_alarm_test_mix"])
+        self.assertEqual(q["normal_bias_test_mix"], b["normal_bias_test_mix"])
+        with self.assertRaises(ValueError):
+            ts.select_two_stage_crossfit(studies, P, t_grid=[3.0], report_rule="list_everything")
+
+
+class TestRecalibrationRule(unittest.TestCase):
+    def test_cli_writes_parent_rule(self):
+        from unittest.mock import patch
+        import execution.calibrate_vision_core as cvc
+        import execution.recalibrate_two_stage as rts
+        from execution.vision_inference import load_thresholds
+        from test_calibrate_vision_core import _build_fake_trainer_dir
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            d = _build_fake_trainer_dir(root, val_select_auroc=0.92, make_separable=True)
+            calib = root / "vision_calib"
+            cvc.run_calibration(d["train_dir"], calib, seed=42, device="cpu", gate_rule="test_aligned_v1",
+                                suppress_min_positives=10)
+            loose = dict(TA_MIN_MACRO10=0.0, TA_MAX_FALSE_ALARM=1.0, TA_MAX_NORMAL_BIAS=1.0,
+                         TA_MIN_FINDING_SUPPORT=0, TA_MIN_NORMALS={}, TA_MIN_ABNORMALS={},
+                         TEST_NORMAL_MIX={"__any__": 1}, TEST_ABNORMAL_MIX={"__any__": 1})
+            patches = [patch.object(cvc, k, v) for k, v in loose.items()]
+            patches.append(patch.object(cvc, "canonical_source", lambda s: "__any__"))
+            for p in patches:
+                p.start()
+            try:
+                out = root / "vision_calib_2s"
+                rc = rts.main(["--train-output-dir", str(d["train_dir"]), "--calib-dir", str(calib),
+                               "--out-dir", str(out), "--report-rule", "two_stage_f1_parent_v1"])
+            finally:
+                for p in patches:
+                    p.stop()
+            self.assertEqual(rc, 0)
+            self.assertEqual(load_thresholds(out / "thresholds.json")["rule"], "two_stage_f1_parent_v1")
+            g = json.loads((out / "go_no_go_calibrated.json").read_text())
+            self.assertEqual((g["report_rule"], g["amendment"]), ("two_stage_f1_parent_v1", "STUDY4_PREREG.md"))
+            with self.assertRaises(rts.RecalibrationError):
+                rts.run_recalibration(d["train_dir"], calib, root / "x", report_rule="nope")
+
+
+if __name__ == "__main__":
+    unittest.main()

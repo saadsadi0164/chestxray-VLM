@@ -34,7 +34,7 @@ from execution.calibrate_vision_core import (  # noqa: E402
     choose_suppressed_classes,
     validate_calibration_inputs,
 )
-from execution.two_stage import TWO_STAGE_RULE, select_two_stage_crossfit  # noqa: E402
+from execution.two_stage import TWO_STAGE_RULE, TWO_STAGE_RULES, select_two_stage_crossfit  # noqa: E402
 from execution.vision_data import atomic_write_json, sha256_file  # noqa: E402
 
 
@@ -50,7 +50,9 @@ def _read_json(p: Path) -> dict[str, Any]:
 
 
 def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=(), suppress_min_positives=None,
-                      t_grid=None) -> dict[str, Any]:
+                      t_grid=None, report_rule: str = TWO_STAGE_RULE) -> dict[str, Any]:
+    if report_rule not in TWO_STAGE_RULES:
+        raise RecalibrationError(f"Unknown report rule {report_rule!r}")
     validated = validate_calibration_inputs(train_output_dir, out_dir)
     calib_p, out_p = Path(calib_dir), Path(out_dir)
     gng0 = _read_json(calib_p / "go_no_go_calibrated.json")
@@ -78,14 +80,14 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
         studies = [studies[i] for i in keep]
         probs = probs[keep]
     suppressed = choose_suppressed_classes(studies, suppress_min_positives) if suppress_min_positives else []
-    res = select_two_stage_crossfit(studies, probs, suppressed=suppressed, t_grid=t_grid)
+    res = select_two_stage_crossfit(studies, probs, suppressed=suppressed, t_grid=t_grid, report_rule=report_rule)
 
     out_p.mkdir(parents=True, exist_ok=True)
     hashes = {"vision_core_pt_sha256": ckpt_sha,
               "val_calib_probabilities_jsonl_sha256": sha256_file(prob_p).lower(),
               "original_go_no_go_calibrated_json_sha256": sha256_file(calib_p / "go_no_go_calibrated.json").lower()}
     if res["feasible"]:
-        thr_payload = {"rule": TWO_STAGE_RULE, "gate": res["gate_thresholds"], "finding": res["finding_thresholds"]}
+        thr_payload = {"rule": report_rule, "gate": res["gate_thresholds"], "finding": res["finding_thresholds"]}
         atomic_write_json(out_p / "thresholds.json", thr_payload)
         hashes["thresholds_json_sha256"] = sha256_file(out_p / "thresholds.json").lower()
     else:
@@ -95,8 +97,8 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
         "overall": "PASS_VALIDATION" if res["feasible"] else "FAIL",
         "status": res.get("status"),
         "note": "Validation results do not replace the test run.",
-        "amendment": "STUDY3_AMENDMENT_A.md",
-        "report_rule": TWO_STAGE_RULE,
+        "amendment": "STUDY3_AMENDMENT_A.md" if report_rule == TWO_STAGE_RULE else "STUDY4_PREREG.md",
+        "report_rule": report_rule,
         "gate_rule": "test_aligned_v1",
         "test_aligned_gate": {
             "binding": True,
@@ -115,7 +117,7 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
         "operating_sources": sorted(op_set),
         "hashes": hashes,
     }
-    report = {"report_rule": TWO_STAGE_RULE, "amendment": "STUDY3_AMENDMENT_A.md", "hashes": hashes,
+    report = {"report_rule": report_rule, "amendment": gng["amendment"], "hashes": hashes,
               "chosen_t": res.get("chosen_t"), "gate_thresholds": res.get("gate_thresholds"),
               "finding_thresholds": res.get("finding_thresholds"), "grid": res["grid"],
               "suppressed_classes": suppressed, "n_studies": len(studies)}
@@ -131,9 +133,11 @@ def main(argv=None) -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--operating-source", action="append", default=[])
     ap.add_argument("--suppress-classes-below", type=int, default=SUPPRESS_MIN_POSITIVES_DEFAULT)
+    ap.add_argument("--report-rule", choices=TWO_STAGE_RULES, default=TWO_STAGE_RULE,
+                    help="two_stage_f1_v1 (Study 3 Amendment A) or two_stage_f1_parent_v1 (Study 4 Rule 1)")
     args = ap.parse_args(argv)
     res = run_recalibration(args.train_output_dir, args.calib_dir, args.out_dir, tuple(args.operating_source),
-                            args.suppress_classes_below)
+                            args.suppress_classes_below, report_rule=args.report_rule)
     g = res["go_no_go_calibrated"]["test_aligned_gate"]
     ta = g.get("chosen_test_aligned") or {}
     print(f"[Two-stage] overall={res['go_no_go_calibrated']['overall']} t={g.get('chosen_t')} "

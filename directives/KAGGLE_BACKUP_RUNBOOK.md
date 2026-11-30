@@ -269,3 +269,14 @@ With this method, **each session is run via `Save Version -> Save & Run All (Com
    - If training stopped at the 11-hour cutoff, repeat Session 2 restoring the newest Session 2 output (`--resume` is added automatically when `last_state.pt` exists) until `vision_core.pt` and `go_no_go.json` exist.
 3. **Session 3 (Calibration)**: attach the completed training version's output, run `STAGE=restore` + `STAGE=calibrate` via **Save & Run All (Commit)**. Send calibration files to Claude and wait for approval.
 4. **Session 4 (One-Time Locked Test — only after Claude approves)**: attach the calibration version's output (keeping `chestxray-locked-testset` and `chestxray-v31-outputs` attached), run `STAGE=restore` + `STAGE=test` **once** via **Save & Run All (Commit)**, then download the saved outputs (`vision_test/`, `vision_calib/`, `vision_train/`, `logs/`).
+
+## Study 4 (only if Study 3 ends without SHIP_BACKUP; `directives/STUDY4_PREREG.md`)
+Same cells and stages as Study 3, with `STUDY=4` in front of every stage command, e.g.
+`!cd /kaggle/working/code && STUDY=4 STAGE=data bash scripts/run_kaggle_backup.sh`. Before the data stage,
+`CHEXPERT_FRESH_AFTER_PATIENT` must be set to the value recorded in `STUDY4_PREREG.md` (taken from Study 3's
+data log). `STUDY=4` adds rule 2 and the extra U-Ones at the data stage and rule 1 (`two_stage_f1_parent_v1`)
+at `recalibrate`; `test` then uses `STUDY4_PREREG.md` as the decision rule. Start from empty work folders.
+
+## App: backup report mode
+`BACKUP_MODEL_DIR=<folder with vision_core.pt, thresholds.json[, go_no_go_calibrated.json]> python app.py`
+adds a "Backup Vision Core" mode that runs exactly the tested path (Vision Core -> thresholds -> template report).

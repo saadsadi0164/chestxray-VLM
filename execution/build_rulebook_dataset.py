@@ -1778,6 +1778,34 @@ def resolve_deferred_u_ones(
     return train_recs, kept_val, stats
 
 
+PARENT_CHILD = ("Cardiomegaly", "Enlarged Cardiomediastinum")
+
+
+def apply_parent_ecm(recs: list[dict[str, Any]]) -> dict[str, int]:
+    """
+    Study 4 Rule 2: an enlarged heart is part of an enlarged cardiomediastinal silhouette, so a study labelled
+    Cardiomegaly is also labelled Enlarged Cardiomediastinum (radiologist test convention). Applied to train and
+    validation records alike; an uncertain Cardiomegaly makes Enlarged Cardiomediastinum uncertain (never
+    positive). Sources that do not annotate Enlarged Cardiomediastinum keep it masked in training.
+    """
+    child, parent = PARENT_CHILD
+    stats = {"parent_added": 0, "parent_uncertain_added": 0}
+    for r in recs:
+        labels = {f["label"] for f in r["findings"]}
+        if child in labels and parent not in labels:
+            r["findings"] = list(r["findings"]) + [{"label": parent, "zone": PATHOLOGY_ONTOLOGY[parent]["default_zone"]}]
+            stats["parent_added"] += 1
+            unc = set(r.get("uncertain_labels") or [])
+            if parent in unc:
+                r["uncertain_labels"] = sorted(unc - {parent})
+        elif child in set(r.get("uncertain_labels") or []) and parent not in labels:
+            unc = set(r.get("uncertain_labels") or [])
+            if parent not in unc:
+                r["uncertain_labels"] = sorted(unc | {parent})
+                stats["parent_uncertain_added"] += 1
+    return stats
+
+
 def assign_val_roles(val_recs: list[dict[str, Any]]) -> dict[str, int]:
     """
     Study 3: never-used CheXpert patients ("fresh") form the calibration/gate half of validation; CheXpert
@@ -2351,6 +2379,8 @@ def main() -> None:
                         help="Study 2: per-source validation ratio, e.g. padchest=0.25 (repeatable).")
     parser.add_argument("--chexpert-u-ones", default="",
                         help="Study 2: comma-separated canonical labels whose CheXpert 'uncertain' counts as present.")
+    parser.add_argument("--parent-ecm-from-cardiomegaly", action="store_true",
+                        help="Study 4 Rule 2: Cardiomegaly also labels Enlarged Cardiomediastinum (train and val).")
     parser.add_argument("--defer-chexpert-u-ones", action="store_true",
                         help="Study 3: U-Ones are positives in train but masked (uncertain) in validation.")
     parser.add_argument("--chexpert-fresh-after-patient", type=int, default=None,
@@ -2476,6 +2506,8 @@ def main() -> None:
         train_recs, val_recs, u_stats = resolve_deferred_u_ones(train_recs, val_recs)
         if args.defer_chexpert_u_ones:
             print(f"[U-Ones] {u_stats}", flush=True)
+        if args.parent_ecm_from_cardiomegaly:
+            print(f"[Parent rule] train {apply_parent_ecm(train_recs)} val {apply_parent_ecm(val_recs)}", flush=True)
         if args.chexpert_fresh_after_patient is not None:
             print(f"[Val roles] {assign_val_roles(val_recs)} (fresh CheXpert patients > "
                   f"{args.chexpert_fresh_after_patient} -> calib; earlier CheXpert -> select)", flush=True)

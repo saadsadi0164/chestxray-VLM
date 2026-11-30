@@ -12,6 +12,14 @@ TRAIN_DIR="${TRAIN_DIR:-${WORK}/vision_train}"
 CALIB_DIR="${CALIB_DIR:-${WORK}/vision_calib}"
 # Study 3 Amendment A: two-stage re-calibration output; the one-time test reads this folder.
 CALIB2_DIR="${CALIB2_DIR:-${WORK}/vision_calib_2s}"
+# Study selector (default 3 = the running Study 3; 4 = directives/STUDY4_PREREG.md rules 1-3).
+STUDY="${STUDY:-3}"
+case "${STUDY}" in
+  3) U_ONES="Atelectasis,Edema"; PARENT_FLAG=(); REPORT_RULE="two_stage_f1_v1"; DECISION_RULE="directives/STUDY3_AMENDMENT_A.md" ;;
+  4) U_ONES="Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum"; PARENT_FLAG=(--parent-ecm-from-cardiomegaly)
+     REPORT_RULE="two_stage_f1_parent_v1"; DECISION_RULE="directives/STUDY4_PREREG.md" ;;
+  *) echo "ERROR: STUDY must be 3 or 4 (got '${STUDY}')." >&2; exit 2 ;;
+esac
 TEST_DIR="${TEST_DIR:-${WORK}/vision_test}"
 LOCKED_DIR="${LOCKED_DIR:-/kaggle/input/chestxray-locked-testset}"
 V31_JSON="${V31_JSON:-/kaggle/input/chestxray-v31-outputs/v3_test.json}"
@@ -425,7 +433,8 @@ stage_data() {
     --max-nih 20000 \
     --max-chexpert 50000 \
     --max-padchest 10000 \
-    --chexpert-u-ones Atelectasis,Edema \
+    --chexpert-u-ones "${U_ONES}" \
+    "${PARENT_FLAG[@]}" \
     --defer-chexpert-u-ones \
     --chexpert-fresh-after-patient "${CHEXPERT_FRESH_AFTER_PATIENT}" \
     --img-cache-dir "${IMG_DIR}" \
@@ -669,7 +678,7 @@ if op.get("rule"):
 }
 
 stage_recalibrate() {
-  echo "=== [STAGE=recalibrate] Study 3 Amendment A: two-stage re-calibration (saved probabilities only) ==="
+  echo "=== [STAGE=recalibrate] Study ${STUDY}: two-stage re-calibration, rule ${REPORT_RULE} (saved probabilities only) ==="
   if [[ -e "${CALIB2_DIR}" ]]; then
     echo "ERROR: ${CALIB2_DIR} already exists; refusing to overwrite a re-calibration." >&2
     return 1
@@ -682,7 +691,8 @@ stage_recalibrate() {
     --operating-source CheXpert \
     --operating-source PadChest-GR \
     --operating-source SIIM \
-    --suppress-classes-below 10 || rc=$?
+    --suppress-classes-below 10 \
+    --report-rule "${REPORT_RULE}" || rc=$?
   if [[ "${rc}" -ne 0 && "${rc}" -ne 1 ]]; then
     echo "ERROR: re-calibration failed (exit code ${rc})." >&2
     return "${rc}"
@@ -692,7 +702,7 @@ stage_recalibrate() {
 }
 
 stage_test() {
-  echo "=== [STAGE=test] One-Time Locked Test Evaluation (two-stage, STUDY3_AMENDMENT_A.md) ==="
+  echo "=== [STAGE=test] One-Time Locked Test Evaluation (Study ${STUDY}, ${DECISION_RULE}) ==="
   local go_no_go_path="${CALIB2_DIR}/go_no_go_calibrated.json"
   if [[ ! -f "${go_no_go_path}" ]]; then
     echo "ERROR: Refusing STAGE=test (without calling Python): missing ${go_no_go_path}." >&2
@@ -713,7 +723,7 @@ stage_test() {
     --train-output-dir "${TRAIN_DIR}" \
     --reports-dir "${RESOLVED_LOCKED_DIR}" \
     --hash-file directives/locked_testset_sha256.json \
-    --decision-rule directives/STUDY3_AMENDMENT_A.md \
+    --decision-rule "${DECISION_RULE}" \
     --v31-results "${RESOLVED_V31_JSON}" \
     --out-dir "${TEST_DIR}" \
     --deciding-exclude-source ChestX-Det \

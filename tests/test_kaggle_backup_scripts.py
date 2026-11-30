@@ -1007,6 +1007,38 @@ exit 0
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn("refusing to overwrite", res2.stdout + res2.stderr)
 
+    def test_22_study4_selector_passes_rules_and_rejects_unknown_study(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            env["STUDY"] = "4"
+            res = self._run_stage("data", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            b = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/build_rulebook_dataset.py"][0]
+            self.assertEqual(b[b.index("--chexpert-u-ones") + 1],
+                             "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum")
+            self.assertEqual(b.count("--parent-ecm-from-cardiomegaly"), 1)
+            res = self._run_stage("recalibrate", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            rc = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/recalibrate_two_stage.py"][0]
+            self.assertEqual(rc[rc.index("--report-rule") + 1], "two_stage_f1_parent_v1")
+            self.assertTrue((REPO_ROOT / "directives" / "STUDY4_PREREG.md").is_file())
+            # Default stays Study 3: no parent flag, Amendment A rule.
+            env3 = self._base_env(root / "s3", fake_py)
+            call_log.unlink()
+            _create_fake_locked_dir(root / "s3" / "locked_input")
+            self.assertEqual(self._run_stage("data", env3).returncode, 0)
+            b3 = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/build_rulebook_dataset.py"][0]
+            self.assertNotIn("--parent-ecm-from-cardiomegaly", b3)
+            self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")
+            env["STUDY"] = "5"
+            bad = self._run_stage("check", env)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("STUDY must be 3 or 4", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,7 +62,7 @@ def _validate_thresholds(raw: Any) -> dict[str, float | None]:
     return cleaned
 
 
-TWO_STAGE_RULES: tuple[str, ...] = ("two_stage_f1_v1",)
+from execution.report_parents import TWO_STAGE_PARENT_RULE, TWO_STAGE_RULES, add_report_parents  # noqa: E402
 
 
 def _validate_any_thresholds(raw: Any) -> dict[str, Any]:
@@ -87,15 +87,17 @@ def select_reported_classes(probabilities: dict[str, float], thresholds: dict[st
     """
     Classes a report lists. Flat thresholds: p >= tau. Two-stage: the study is abnormal iff some class reaches
     its gate threshold; then classes reaching their finding threshold are listed (if none, the classes that
-    reached their gate threshold).
+    reached their gate threshold). Rule two_stage_f1_parent_v1 also lists parents of listed children.
     """
     if "rule" in thresholds:
         gate, finding = thresholds["gate"], thresholds["finding"]
         crossed = [c for c in FINDING_CLASSES if gate[c] is not None and probabilities[c] >= gate[c]]
         if not crossed:
             return []
-        listed = [c for c in FINDING_CLASSES if finding[c] is not None and probabilities[c] >= finding[c]]
-        return listed or crossed
+        listed = [c for c in FINDING_CLASSES if finding[c] is not None and probabilities[c] >= finding[c]] or crossed
+        if thresholds["rule"] == TWO_STAGE_PARENT_RULE:
+            return add_report_parents(listed, gate)
+        return listed
     return [c for c in FINDING_CLASSES if thresholds[c] is not None and probabilities[c] >= thresholds[c]]
 
 

@@ -34,28 +34,33 @@ from execution.calibrate_vision_core import (
 )
 from execution.report_writer import write_report
 
-TWO_STAGE_RULE = "two_stage_f1_v1"
+from execution.report_parents import (  # noqa: E402  (Study 4 Rule 1, shared with inference)
+    TWO_STAGE_PARENT_RULE,
+    TWO_STAGE_RULE,
+    TWO_STAGE_RULES,
+    add_report_parents,
+)
 Z_GRID = tuple(round(-2.0 + 0.25 * i, 2) for i in range(25))  # -2.0 .. 4.0
 MIN_FINDING_POSITIVES = 5
 
 
 def two_stage_labels(probs_row: Sequence[float], gate: dict[str, float | None],
-                     finding: dict[str, float | None]) -> list[str]:
+                     finding: dict[str, float | None], parents: bool = False) -> list[str]:
     """Labels a two-stage report lists for one study (empty list = normal study)."""
     p = {cls: float(probs_row[i]) for i, cls in enumerate(FINDING_CLASSES)}
     crossed = [c for c in FINDING_CLASSES if gate[c] is not None and p[c] >= gate[c]]
     if not crossed:
         return []
-    listed = [c for c in FINDING_CLASSES if finding[c] is not None and p[c] >= finding[c]]
-    return listed or crossed
+    listed = [c for c in FINDING_CLASSES if finding[c] is not None and p[c] >= finding[c]] or crossed
+    return add_report_parents(listed, gate) if parents else listed
 
 
 def score_two_stage(studies: Sequence[dict[str, Any]], probs: np.ndarray, gate: dict[str, float | None],
-                    finding: dict[str, float | None]) -> list[dict[str, Any]]:
+                    finding: dict[str, float | None], parents: bool = False) -> list[dict[str, Any]]:
     """Template reports (write_report, zone=None) scored with the locked-test scorer, as in calibration."""
     out = []
     for i, st in enumerate(studies):
-        findings = [{"label": c, "zone": None} for c in two_stage_labels(probs[i], gate, finding)]
+        findings = [{"label": c, "zone": None} for c in two_stage_labels(probs[i], gate, finding, parents)]
         out.append(benchmark_baseline._score_record(st, write_report(findings), 0.0))
     return out
 
@@ -105,13 +110,17 @@ def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str,
 
 
 def select_two_stage_crossfit(studies: Sequence[dict[str, Any]], probs: np.ndarray,
-                              suppressed: Sequence[str] = (), t_grid: Sequence[float] | None = None) -> dict[str, Any]:
+                              suppressed: Sequence[str] = (), t_grid: Sequence[float] | None = None,
+                              report_rule: str = TWO_STAGE_RULE) -> dict[str, Any]:
     """
     Patient 2-fold cross-fitting (`calib-fold-v1`): for each t, gate and listing thresholds are fitted on one
     fold (listing thresholds nested inside the fold) and the other fold is scored; the out-of-fold reports are
     judged with the Study 3 test-aligned gate. Chosen t = feasible t with the highest 10-finding macro
     (ties -> larger t); final thresholds refitted on all studies.
     """
+    if report_rule not in TWO_STAGE_RULES:
+        raise ValueError(f"Unknown report rule {report_rule!r}")
+    parents = report_rule == TWO_STAGE_PARENT_RULE
     probs = np.asarray(probs, dtype=np.float64)
     if probs.shape != (len(studies), len(FINDING_CLASSES)):
         raise ValueError(f"probs shape {probs.shape} != ({len(studies)}, {len(FINDING_CLASSES)})")
@@ -129,14 +138,14 @@ def select_two_stage_crossfit(studies: Sequence[dict[str, Any]], probs: np.ndarr
                 raise ValueError(f"Fold {fit_f} has too few normal studies or fold {eval_f} is empty")
             gate = apply_suppression(compute_max_z_thresholds(ref, t), suppressed)
             finding = fit_finding_thresholds([studies[i] for i in fit_idx], probs[fit_idx], ref, gate)
-            for i, rec in zip(ev_idx, score_two_stage([studies[i] for i in ev_idx], probs[ev_idx], gate, finding)):
+            for i, rec in zip(ev_idx, score_two_stage([studies[i] for i in ev_idx], probs[ev_idx], gate, finding, parents)):
                 oof[i] = rec
         ta = test_aligned_metrics(oof, studies)
         reasons = _test_aligned_reasons(ta)
         entries.append({"t": t, "test_aligned": ta, "listing": _listing_stats(oof, studies),
                         "feasible": not reasons, "infeasibility_reasons": reasons})
     feasible = [e for e in entries if e["feasible"]]
-    res: dict[str, Any] = {"report_rule": TWO_STAGE_RULE, "gate_rule": "test_aligned_v1",
+    res: dict[str, Any] = {"report_rule": report_rule, "gate_rule": "test_aligned_v1",
                            "suppressed_classes": sorted(suppressed), "grid": entries,
                            "feasible": bool(feasible)}
     if not feasible:

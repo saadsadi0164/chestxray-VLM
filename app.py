@@ -20,6 +20,18 @@ from execution.analyze_xray import ChestXRayPipeline, find_default_xray
 # Initialize unified Stage 1 (CAD Ensemble) + Stage 2 (SmolVLM-500M + LoRA) pipeline
 pipeline = ChestXRayPipeline(load_cad=True, use_lora=True)
 
+# Optional backup report path (RAD-DINO Vision Core + calibrated thresholds + template report): set
+# BACKUP_MODEL_DIR to a folder with vision_core.pt and thresholds.json (see execution/backup_app.py).
+BACKUP_MODE = "Backup Vision Core (RAD-DINO + calibrated template report)"
+backup = None
+if os.environ.get("BACKUP_MODEL_DIR"):
+    try:
+        from execution.backup_app import BackupVisionReporter
+
+        backup = BackupVisionReporter(os.environ["BACKUP_MODEL_DIR"])
+    except Exception as exc:  # the app still runs the v3.1 pipeline
+        print(f"[ChestXStudio] Backup model not loaded: {exc}")
+
 
 def ui_analyze(
     image: Image.Image | None,
@@ -31,6 +43,12 @@ def ui_analyze(
         return "Please upload a frontal chest X-ray image (PA or AP).", None, []
 
     try:
+        if pipeline_mode == BACKUP_MODE:
+            if backup is None:
+                return "Backup model is not loaded (set BACKUP_MODEL_DIR).", None, []
+            report, rows = backup.analyze(image)
+            table = [[c, p, f"gate {g} / list {f}", s, "-"] for c, p, g, f, s in rows]
+            return report, None, table
         mode_key = "pure_vlm" if "Pure VLM" in pipeline_mode else "audited"
         res = pipeline.analyze(
             image=image,
@@ -71,7 +89,7 @@ with gr.Blocks(title="ChestXStudio Clinical Workstation") as interface:
                 choices=[
                     "Audited Hybrid (4-Model CAD + SmolVLM LoRA - Recommended)",
                     "Pure VLM (SmolVLM LoRA Standalone CoT)",
-                ],
+                ] + ([BACKUP_MODE] if backup is not None else []),
                 value="Audited Hybrid (4-Model CAD + SmolVLM LoRA - Recommended)",
                 label="2. Inference Architecture Mode",
             )
