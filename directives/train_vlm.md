@@ -112,7 +112,7 @@ python execution/train_rulebook_vlm.py \
 
 ## Anti-Hallucination Training Safeguards
 1. **Assistant-Only Loss Masking:** Prompt/system/`<image>` tokens are masked (`labels[:prompt_len] = -100`) so cross-entropy optimizes only the structured 3-section report.
-2. **Class Rebalancing:** `--max-normal-ratio 0.22` and `--min-class-count` prevent majority-normal collapse.
+2. **Class Rebalancing:** `--max-normal-ratio 0.35`, `--min-class-count` and `--max-oversample 3` prevent both majority-normal collapse and an over-calling (abnormal) prior.
 3. **Dual-Conditioned CoT Samples:** Every image yields both a Pure-Image CoT target and a CAD-Grounded CoT target.
 4. **Validation Audit Gate:** Post-training evaluation reloads the best checkpoint and checks 5-Rule structure compliance plus exact per-label precision/recall parsed from Sections 2-3.
 
