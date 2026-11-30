@@ -51,7 +51,7 @@ fi
 if [[ "${{1:-}}" == "execution/remove_val_twins.py" ]]; then
   prev=""
   for a in "$@"; do
-    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; fi
+    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; printf '{{}}' > "$a/quality_filter.json"; fi
     prev="$a"
   done
 fi
@@ -711,7 +711,7 @@ fi
 if [[ "${{1:-}}" == "execution/remove_val_twins.py" ]]; then
   prev=""
   for a in "$@"; do
-    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; fi
+    if [[ "$prev" == "--data-dir" ]]; then mkdir -p "$a"; printf '{{"removed_train_patients": []}}' > "$a/val_twin_removed.json"; printf '{{}}' > "$a/quality_filter.json"; fi
     prev="$a"
   done
 fi
@@ -1035,6 +1035,7 @@ exit 0
             self.assertIn("rsna=0", [b[i + 1] for i, x in enumerate(b) if x == "--source-val-ratio"])
             tw = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"][0]
             self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA"])
+            self.assertEqual(len([c for c in calls if c and c[0] == "execution/quality_filter.py"]), 1)
             self.assertEqual(b[b.index("--chexpert-u-ones") + 1],
                              "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum")
             self.assertEqual(b.count("--parent-ecm-from-cardiomegaly"), 1)
@@ -1052,6 +1053,7 @@ exit 0
             self.assertNotIn("--parent-ecm-from-cardiomegaly", b3)
             self.assertIn("--siim-pneumo", b3)
             self.assertNotIn("--rsna-dir", b3)
+            self.assertFalse(any(c and c[0] == "execution/quality_filter.py" for c in self._read_recorded_calls(call_log)))
             self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")
             env["STUDY"] = "5"
             bad = self._run_stage("check", env)

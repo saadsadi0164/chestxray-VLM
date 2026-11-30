@@ -530,6 +530,15 @@ if exact > 0 or near > 0:
     return 1
   fi
 
+  # Study 4 rule 5: data-quality filter (unreadable/blank images, contradictory duplicate labels, train=val images).
+  if [[ "${STUDY}" == "4" ]]; then
+    "${PYTHON_BIN}" execution/quality_filter.py --data-dir "${DATA_DIR}"
+    if [[ ! -s "${DATA_DIR}/quality_filter.json" ]]; then
+      echo "ERROR: the quality filter did not write ${DATA_DIR}/quality_filter.json" >&2
+      return 1
+    fi
+  fi
+
   du -sh "${IMG_DIR}" 2>/dev/null | awk '{print "[Disk] image cache " $1}' || true
   check_free_disk_gb "${MIN_FREE_GB_TRAIN}"
   stage_preflight

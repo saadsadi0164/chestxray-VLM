@@ -279,8 +279,9 @@ data log). Study 4 also needs three inputs (the data stage refuses without them)
   folder holding `stage_2_train_labels.csv` and `stage_2_detailed_class_info.csv`.
 - `RSNA_MAPPING_JSON`: the "Mapping of the RSNA dataset to the original NIH dataset" JSON from RSNA's challenge
   page, uploaded as a private Kaggle dataset.
-- `SIIM_FULL_DIR`: a Kaggle copy of the SIIM-ACR Pneumothorax training set with `train-rle.csv` and the images
-  (DICOM or PNG named by ImageId). `STUDY=4` adds rule 2 and the extra U-Ones at the data stage and rule 1 (`two_stage_f1_parent_v1`)
+- `SIIM_FULL_DIR`: attach the Kaggle dataset `jesperdramsch/siim-acr-pneumothorax-segmentation-data`
+  (`train-rle.csv` + DICOM images) and point to its folder.
+The data stage then runs the quality filter (`quality_filter.json` in the dataset folder lists what was dropped). `STUDY=4` adds rule 2 and the extra U-Ones at the data stage and rule 1 (`two_stage_f1_parent_v1`)
 at `recalibrate`; `test` then uses `STUDY4_PREREG.md` as the decision rule. Start from empty work folders.
 
 ## App: backup report mode

@@ -123,3 +123,52 @@ class TestTwinRemovalMultiSource(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQualityFilter(unittest.TestCase):
+    def test_blank_unreadable_conflicting_duplicates_and_val_copies(self):
+        from execution.quality_filter import image_quality, quality_filter
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rng = np.random.default_rng(0)
+
+            def img(name, seed):
+                a = np.random.default_rng(seed).integers(20, 230, (64, 64)).astype(np.uint8)
+                Image.fromarray(a).save(d / name)
+                return str(d / name)
+            good = img("good.png", 1)
+            dup_a, dup_b = img("dup_a.png", 2), str(d / "dup_b.png")
+            (d / "dup_b.png").write_bytes((d / "dup_a.png").read_bytes())
+            same_a, same_b = img("same_a.png", 3), str(d / "same_b.png")
+            (d / "same_b.png").write_bytes((d / "same_a.png").read_bytes())
+            leak, val_img = img("leak.png", 4), str(d / "val.png")
+            (d / "val.png").write_bytes((d / "leak.png").read_bytes())
+            Image.fromarray(np.full((64, 64), 128, np.uint8)).save(d / "blank.png")
+            (d / "broken.png").write_bytes(b"not an image")
+            Image.fromarray(np.full((64, 64), 255, np.uint8)).save(d / "val_blank.png")
+            self.assertIsNone(image_quality(good)[1])
+            self.assertEqual(image_quality(str(d / "blank.png"))[1], "blank_low_std")
+            self.assertEqual(image_quality(str(d / "broken.png"))[1], "unreadable")
+            # 16-bit radiographs (PadChest) are rescaled, not clipped to 8 bits and mistaken for saturated images.
+            a16 = (np.random.default_rng(5).integers(2000, 60000, (64, 64))).astype(np.uint16)
+            Image.fromarray(a16).save(d / "img16.png")
+            self.assertIsNone(image_quality(str(d / "img16.png"))[1])
+            cx = lambda p, labels, pid: {"source": "CheXpert", "image_path": p, "labels": labels,  # noqa: E731
+                                         "patient_id": pid}
+            train = [cx(good, ["Edema"], "1"), cx(good, ["Edema"], "1"),  # oversampled copy of one image: kept
+                     cx(dup_a, ["Edema"], "2"), cx(dup_b, [], "3"),          # same pixels, contradicting labels
+                     cx(same_a, ["Effusion"], "4"), cx(same_b, ["Effusion"], "5"),  # same pixels, same labels
+                     cx(leak, ["Edema"], "6"), cx(str(d / "blank.png"), ["Edema"], "7"),
+                     cx(str(d / "broken.png"), [], "8")]
+            val = [cx(val_img, [], "9"), cx(str(d / "val_blank.png"), [], "10")]
+            (d / "train.jsonl").write_text("".join(json.dumps(r) + "\n" for r in train))
+            (d / "val.jsonl").write_text("".join(json.dumps(r) + "\n" for r in val))
+            rep = quality_filter(d, workers=1)
+            kept = [Path(json.loads(x)["image_path"]).name for x in (d / "train.jsonl").read_text().splitlines()]
+            self.assertEqual(kept, ["good.png", "good.png", "same_a.png"])
+            vkept = [Path(json.loads(x)["image_path"]).name for x in (d / "val.jsonl").read_text().splitlines()]
+            self.assertEqual(vkept, ["val.png"])
+            self.assertEqual(rep["reasons"]["train:duplicate_conflicting_labels"], 2)
+            self.assertEqual(rep["reasons"]["train:identical_to_validation_image"], 1)
+            with self.assertRaises(FileExistsError):
+                quality_filter(d, workers=1)

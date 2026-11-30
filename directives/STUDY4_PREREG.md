@@ -45,6 +45,18 @@ rules below. Select it with `STUDY=4` in `scripts/run_kaggle_backup.sh` (default
    - Known limitation: SIIM images of the same NIH patient have different ImageIds, so SIIM train/validation is
      split by image, as in Studies 2-3.
 
+5. **Data-quality filter** (`execution/quality_filter.py`, after the build and twin checks, before training):
+   drops unreadable images; blank or washed-out images (grey-level std < 8, 1st-99th percentile range < 20, or
+   > 60% of pixels at the extremes; 16-bit images are rescaled first); training images that appear twice with
+   contradicting labels on a class both copies supervise (every copy) or twice with the same labels (one kept);
+   and training images identical to a validation image. Validation only loses unreadable/blank images. The
+   stage fails if more than 10% of images are dropped. Checked on the 300 locked-test images (no labels used):
+   0 flagged.
+
+Kaggle inputs: SIIM = `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (rehosted with SIIM/ACR
+permission; `train-rle.csv` + DICOM); RSNA = competition `rsna-pneumonia-detection-challenge`; RSNA->NIH
+mapping JSON from RSNA's challenge page (not on Kaggle); NIH = `nih-chest-xrays/data` (already used).
+
 Unchanged: data sources and caps (except rule 4), RAD-DINO backbone and training recipe, two-stage F1 listing, the
 `test_aligned_v1` gate and its limits, deciding findings, data minimums, the 175-study deciding set and the four
 test targets (normal bias < 0.15, macro sensitivity >= 0.60 over findings with >= 5 cases, false alarm < 0.25,
