@@ -9,7 +9,7 @@ are in [`README.md`](README.md); procedures are in [`directives/`](directives).
   The bundled adapter `chestxray_smolvlm_lora/` is the v1 OpenI adapter.
 - **v2 training** (`execution/build_rulebook_dataset.py` → `execution/train_rulebook_vlm.py`) is
   ready for a CUDA GPU (Kaggle/Colab). A trained v2 adapter is used by passing `--adapter <dir>`.
-- **Tests:** `python -m unittest discover -s tests -v` (39 tests).
+- **Tests:** `python -m unittest discover -s tests -v` (55 tests).
 
 ## Reliability & UX audit (November 30, 2026)
 
@@ -37,8 +37,18 @@ Fixed:
 7. **Cleanup:** removed the duplicate `agent.md`, dead `file:///Users/...` links, the empty model-card
    template; added `requirements.txt`.
 
+## Rulebook v3: evidence-only interpretation (November 30, 2026)
+
+Research-driven changes to stop the model from asserting unverified findings (details and citations in
+`directives/train_vlm.md`): label-verified supervision with masked unverified spans, region-by-region findings,
+no measurements/priors, verified-only CAD distractors, new CAD-miss mode, non-diagnostic hard negatives,
+post-hoc CAD verification of pure-VLM findings, and a report consistency check. v2 adapters remain supported;
+v3 needs a dataset rebuild + retrain.
+
 ## Next steps
 
-1. Finish the v2 training run (`directives/train_vlm.md`) and check `metrics.json` in the output dir.
+1. Finish the current v2 run, then rebuild the dataset (v3 is now the default) and retrain; compare both
+   adapters' `metrics.json` (especially `pure_label_precision`, `cad_false_alert_rejection`,
+   `cad_missed_finding_recovery`, `non_diagnostic_detection`).
 2. Benchmark it on the holdout set with `execution/benchmark_etiologies.py --test-authenticator-fp`.
 3. If it passes the gates, point the app at it (`python app.py --adapter <dir>`) or replace `chestxray_smolvlm_lora/`.

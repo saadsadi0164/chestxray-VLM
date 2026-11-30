@@ -34,6 +34,8 @@ def main() -> None:
     parser.add_argument("--adapter", default=DEFAULT_ADAPTER_PATH, help="LoRA adapter directory.")
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument("--no-vlm", action="store_true", help="Audited mode without the VLM (CAD-only report, no VLM download).")
+    parser.add_argument("--no-verify", action="store_true",
+                        help="pure_vlm mode: skip the post-hoc check of VLM findings against the CAD ensemble.")
     parser.add_argument("--save-overlay", default=None, help="Write the CAM overlay PNG here.")
     parser.add_argument("--json", default=None, help="Write the full result (report, findings, telemetry) as JSON here.")
     args = parser.parse_args()
@@ -55,7 +57,7 @@ def main() -> None:
     pipeline = ChestXRayPipeline(
         base_model_id=args.base_model,
         adapter_path=args.adapter,
-        load_cad=(args.mode == "audited"),
+        load_cad=(args.mode == "audited" or not args.no_verify),
         load_vlm=not args.no_vlm,
     )
     print(f"Loaded      : {pipeline.describe()}")

@@ -27,12 +27,18 @@ clinical rulebook and (v2 adapters) independently confirms or rejects each CAD a
      filtered clause-by-clause against the CAD findings.
    - If the VLM fails, the CAD report is still returned.
 
-### 5-rule clinical rulebook
-1. **Systematic search** — airways, lungs/pleura, mediastinum, heart, bones.
-2. **Observation before etiology** — visual features before the diagnosis.
-3. **Spatial grounding** — every finding has a side and zone.
-4. **Explicit negatives** — absent acute emergencies are stated as absent.
-5. **Uncertainty calibration** — phrasing follows the calibrated probability.
+### 5-rule clinical rulebook (v3, evidence-only)
+1. **Systematic search** — one short line per region, fixed order: lines/devices, lungs, pleura, heart/mediastinum, bones.
+2. **Observation before etiology** — the visual feature first, the diagnosis in brackets after it.
+3. **Spatial grounding** — side and zone for every finding (trained only from real boxes/masks/sides).
+4. **Explicit negatives** — absent emergencies are stated as absent, but only trained where a label verifies absence.
+5. **Evidence only** — no priors, comparisons, measurements or history; CAD alerts not visible are rejected;
+   broken or non-chest images are called non-diagnostic. (In audited mode the CAD probabilities additionally set
+   calibrated phrasing.)
+
+Training targets supervise only statements the dataset label actually supports; everything else is excluded from
+the loss. Details and the research behind each rule: [`directives/train_vlm.md`](directives/train_vlm.md).
+Pure-VLM reports are post-hoc verified against the CAD ensemble, and every report is checked for internal consistency.
 
 ---
 

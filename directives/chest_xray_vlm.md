@@ -39,4 +39,8 @@ Execute deterministic, hallucination-resistant multimodal analysis of frontal ch
 - **Degenerate VLM Text:** v1 free-text sentences must look like language and mention a chest-radiology term before the clause guardrail even runs (an untrained/garbled model otherwise leaked token soup into reports).
 - **VLM Failure:** A VLM exception must never lose the CAD report; `analyze()` returns the CAD-only report with a warning.
 - **Missing Adapter:** A missing adapter directory now prints a loud warning and the UI shows "base model (NO adapter)"; it used to fall back silently.
+- **Prompt Version:** v1 adapters use the native OpenI prompt, v2 `SYSTEM_RULEBOOK`, v3 `SYSTEM_RULEBOOK_V3`, chosen from `rulebook_version` in `rulebook_v2.json` (`system_prompt_for`). A mismatched system prompt silently degrades a trained adapter.
+- **Post-hoc Verification (pure VLM mode):** every VLM-asserted finding is checked against the CAD ensemble's image-derived scores (`verify_findings_against_cad`): supported / NOT supported (possible hallucination) / outside CAD coverage. `inference.py --mode pure_vlm` loads the CAD for this unless `--no-verify`. [CheXPoT 2026; V-RAG entity probing 2025]
+- **Consistency Check:** `check_report_consistency` flags Impression findings missing from Localization (and vice versa) and findings that are both asserted and negated; an inconsistent v2/v3 verdict is labelled unreliable.
+- **Non-diagnostic Verdict:** if the VLM answers "non-diagnostic", CAD findings are marked "image non-diagnostic" and the user is warned to check image quality.
 - **Medical Disclaimer:** All outputs must carry non-diagnostic research disclaimers.

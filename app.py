@@ -54,16 +54,22 @@ def _summary_markdown(res: dict[str, Any]) -> str:
     lines: list[str] = []
     if res["mode"] == "pure_vlm":
         findings = res.get("vlm_findings") or {}
+        verification = res.get("vlm_verification") or {}
         if findings:
             lines.append(f"### VLM reports {len(findings)} finding(s)")
-            lines += [f"- **{label}**" + (f" — {zone}" if zone else "") for label, zone in findings.items()]
+            lines += [
+                f"- **{label}**" + (f" — {zone}" if zone else "")
+                + (f" · CAD check: {verification[label]}" if label in verification else "")
+                for label, zone in findings.items()
+            ]
         else:
             lines.append("### VLM report generated")
         lines.append(
             "Format check: " + ("passes the 3-section rulebook" if res.get("format_ok") else
                                 "does **not** follow the 3-section rulebook (" + "; ".join(res.get("format_errors", [])) + ")")
         )
-        lines.append("_Pure VLM output is not cross-checked by the CAD ensemble._")
+        if not verification:
+            lines.append("_Pure VLM output was not cross-checked by the CAD ensemble._")
     else:
         findings = res["cad_findings"]
         if findings:

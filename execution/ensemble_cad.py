@@ -751,6 +751,7 @@ def evaluate_single_image(
     return {
         "top_findings": top_findings,
         "near_misses": subthreshold_findings[:3],
+        "all_records": detected_findings + subthreshold_findings,
         "telemetry_rows": telemetry_rows,
         "overlay_img": overlay_img,
         "composite_cam": composite_cam,

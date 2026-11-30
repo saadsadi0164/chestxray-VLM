@@ -36,8 +36,11 @@ from execution.build_rulebook_dataset import (
     SYSTEM_RULEBOOK,
     build_cad_prompt,
     canonicalize_label,
+    check_report_consistency,
     format_cad_summary,
+    is_non_diagnostic_report,
     parse_report_findings,
+    system_prompt_for,
     validate_rulebook_compliance,
 )
 from execution.ensemble_cad import (
@@ -272,6 +275,33 @@ def filter_unverified_vlm_sentences(
     return kept[:2]
 
 
+def verify_findings_against_cad(
+    vlm_findings: dict[str, str | None],
+    cad_records: list[dict[str, Any]],
+) -> dict[str, str]:
+    """
+    Post-hoc verification layer for VLM-only reports: each asserted finding is looked up in the
+    CAD ensemble's image-derived scores (related labels count). Returns {canon: verdict}.
+    """
+    by_canon: dict[str, list[dict[str, Any]]] = {}
+    for rec in cad_records:
+        canon = canonicalize_label(rec["raw_label"])
+        if canon:
+            by_canon.setdefault(canon, []).append(rec)
+    verdicts: dict[str, str] = {}
+    for canon in vlm_findings:
+        support = [r for c in _related_labels(canon) for r in by_canon.get(c, [])]
+        if not support:
+            verdicts[canon] = "outside CAD coverage (cannot be verified)"
+            continue
+        best = max(support, key=lambda r: r["cal_prob"])
+        if any(r["passed_gate"] for r in support):
+            verdicts[canon] = f"supported by CAD ({best['clinical_name']} {best['cal_prob']:.0%})"
+        else:
+            verdicts[canon] = f"NOT supported by CAD ({best['clinical_name']} {best['cal_prob']:.0%}, below gate)"
+    return verdicts
+
+
 def _calibration_phrase(cal_p: float, raw_p: float, vlm_check: str | None) -> str:
     """Rule 5: probability-calibrated phrasing, downgraded one level when the v2 VLM does not concur."""
     if cal_p >= 0.72 and raw_p >= 0.40:
@@ -461,7 +491,8 @@ class ChestXRayPipeline:
                 self.adapter_meta = json.loads((resolved_adapter / "rulebook_v2.json").read_text(encoding="utf-8"))
             except Exception:
                 self.adapter_meta = {"rulebook_format": "unknown"}
-        self.is_rulebook_v2 = bool(self.adapter_meta)
+        self.is_rulebook_v2 = bool(self.adapter_meta)  # structured rulebook adapter (v2 or v3)
+        self.rulebook_version = int(self.adapter_meta.get("rulebook_version", 2) or 2) if self.is_rulebook_v2 else 1
         self.vlm_image_size = int(self.adapter_meta.get("image_size", 512) or 512)
 
         self.cnn_device = resolve_cnn_device(cnn_device)
@@ -497,7 +528,7 @@ class ChestXRayPipeline:
         elif not self.use_lora:
             vlm = "VLM: base model (NO adapter)"
         else:
-            kind = "v2 rulebook/CAD-authenticator" if self.is_rulebook_v2 else "v1 OpenI"
+            kind = (f"v{self.rulebook_version} rulebook/CAD-authenticator" if self.is_rulebook_v2 else "v1 OpenI")
             vlm = f"VLM: {Path(self.adapter_path).name} ({kind})"
         cad = f"CAD: {self.total_cad_models} models on {self.cnn_device.upper()}" if self.has_cad else "CAD: not loaded"
         return f"{cad} | {vlm} on {self.llm_device.upper()}"
@@ -554,8 +585,9 @@ class ChestXRayPipeline:
             raise RuntimeError("VLM is not loaded.")
         image_rgb = self._prepare_vlm_image(image)
         if self.is_rulebook_v2 or not self.use_lora:
+            system_text = system_prompt_for(self.rulebook_version) if self.is_rulebook_v2 else SYSTEM_RULEBOOK
             messages = [
-                {"role": "system", "content": [{"type": "text", "text": SYSTEM_RULEBOOK}]},
+                {"role": "system", "content": [{"type": "text", "text": system_text}]},
                 {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": user_prompt}]},
             ]
         else:
@@ -626,14 +658,45 @@ class ChestXRayPipeline:
                 max_new_tokens=512 if self.is_rulebook_v2 else 250,
             )
             fmt_ok, fmt_errs = validate_rulebook_compliance(raw_report)
+            vlm_findings = parse_report_findings(raw_report) if self.is_rulebook_v2 else {}
+            if self.is_rulebook_v2:
+                fmt_errs = fmt_errs + check_report_consistency(raw_report)
+                fmt_ok = fmt_ok and not fmt_errs
+            if is_non_diagnostic_report(raw_report):
+                warnings.append("The VLM judged this image non-diagnostic (no interpretable chest anatomy).")
+
+            overlay = display_rgb(image)
+            telemetry_rows: list[list[str]] = []
+            verification: dict[str, str] = {}
+            report = raw_report
+            if self.has_cad and vlm_findings:
+                # Post-hoc verification: every VLM-asserted finding is checked against image-derived CAD evidence.
+                cad_res = evaluate_single_image(
+                    image, ensemble_224=self.ensemble_224, resnet_512=self.resnet_512,
+                    sensitivity_offset=resolve_sensitivity_offset(sensitivity_mode), device_str=self.cnn_device,
+                )
+                verification = verify_findings_against_cad(vlm_findings, cad_res["all_records"])
+                overlay = cad_res["overlay_img"]
+                telemetry_rows = [list(r) for r in cad_res["telemetry_rows"]]
+                report = raw_report.rstrip() + "\n\n[Post-hoc CAD verification of VLM findings]\n" + "\n".join(
+                    f"- {PATHOLOGY_ONTOLOGY[c]['clinical_name']}: {v}" for c, v in verification.items()
+                )
+                unsupported = [c for c, v in verification.items() if v.startswith("NOT supported")]
+                if unsupported:
+                    warnings.append(
+                        "VLM finding(s) not supported by the CAD ensemble: "
+                        + ", ".join(PATHOLOGY_ONTOLOGY[c]["clinical_name"] for c in unsupported)
+                        + ". Treat as possible hallucination."
+                    )
             return {
-                "report": raw_report,
-                "overlay_img": display_rgb(image),
-                "telemetry_rows": [],
+                "report": report,
+                "overlay_img": overlay,
+                "telemetry_rows": telemetry_rows,
                 "cad_findings": [],
                 "near_misses": [],
                 "vlm_raw_text": raw_report,
-                "vlm_findings": parse_report_findings(raw_report) if self.is_rulebook_v2 else {},
+                "vlm_findings": vlm_findings,
+                "vlm_verification": verification,
                 "format_ok": fmt_ok,
                 "format_errors": fmt_errs,
                 "warnings": warnings,
@@ -664,16 +727,22 @@ class ChestXRayPipeline:
                         [{"label": d["raw_label"], "zone": d["location"]} for d in cad_findings]
                     )
                     raw_vlm_text = self._generate_vlm_text(image, build_cad_prompt(cad_summary), max_new_tokens=512)
-                    vlm_findings = parse_report_findings(raw_vlm_text)
-                    covered: set[str] = set()
-                    for d in cad_findings:
-                        related = _related_labels(_cad_canonical_label(d["raw_label"]))
-                        covered |= related
-                        d["vlm_check"] = "confirmed" if related & set(vlm_findings) else "not confirmed"
-                    vlm_only = {c: z for c, z in vlm_findings.items() if c not in covered}
-                    fmt_ok, _ = validate_rulebook_compliance(raw_vlm_text)
-                    if not fmt_ok:
-                        vlm_note = "VLM output did not follow the 3-section format; its verdict may be unreliable"
+                    if is_non_diagnostic_report(raw_vlm_text):
+                        warnings.append("The VLM judged this image non-diagnostic; verify image quality and that it is a chest radiograph.")
+                        vlm_note = "VLM: image judged non-diagnostic; CAD results are unconfirmed"
+                        for d in cad_findings:
+                            d["vlm_check"] = "image non-diagnostic"
+                    else:
+                        vlm_findings = parse_report_findings(raw_vlm_text)
+                        covered: set[str] = set()
+                        for d in cad_findings:
+                            related = _related_labels(_cad_canonical_label(d["raw_label"]))
+                            covered |= related
+                            d["vlm_check"] = "confirmed" if related & set(vlm_findings) else "not confirmed"
+                        vlm_only = {c: z for c, z in vlm_findings.items() if c not in covered}
+                        fmt_ok, _ = validate_rulebook_compliance(raw_vlm_text)
+                        if not fmt_ok or check_report_consistency(raw_vlm_text):
+                            vlm_note = "VLM output was malformed or internally inconsistent; its verdict may be unreliable"
                 else:
                     if not cad_findings:
                         cad_summary = NO_CAD_FINDINGS_SUMMARY + "."

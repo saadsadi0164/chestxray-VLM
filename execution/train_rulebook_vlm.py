@@ -48,10 +48,17 @@ from transformers import AutoModelForImageTextToText, AutoProcessor, get_cosine_
 
 from execution.build_rulebook_dataset import (  # noqa: E402
     PATHOLOGY_ONTOLOGY,
+    V3_REGION_NAMES,
     canonicalize_label,
     extract_cad_prompt_labels,
+    is_non_diagnostic_report,
     parse_report_findings,
     validate_rulebook_compliance,
+)
+
+_V3_REGION_LINE_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(n) for n in V3_REGION_NAMES) + r"):[^\n]*",
+    flags=re.MULTILINE,
 )
 
 AUX_CLASSES: list[str] = sorted(PATHOLOGY_ONTOLOGY.keys()) + ["Normal"]
@@ -100,13 +107,17 @@ def _compute_decision_token_weights(
     diag_weight: float = 6.0,
     decision_weight: float = 8.0,
     boilerplate_weight: float = 0.4,
+    target_text: str | None = None,
+    unsupervised_spans: list[list[int]] | None = None,
 ) -> torch.Tensor:
     """
     Assigns:
       - 0.0 to masked prompt/image tokens
       - `boilerplate_weight` (0.4x) to fixed Rulebook headers & Rule 4 negatives
-      - `diag_weight` (6.0x) to Section 1 positive/normal visual findings & CAD refutations
+      - `diag_weight` (6.0x) to Section 1 positive/normal visual findings, v3 region lines & CAD checks
       - `decision_weight` (8.0x) to Section 2 Localization & Section 3 Impression (concise diagnosis)
+      - 0.0 to v3 `unsupervised_spans` (char offsets in `target_text`): statements the dataset label
+        does not verify (unlabeled negatives, guessed zones) are never trained on.
     """
     loss_weights = torch.zeros_like(input_ids, dtype=torch.float32)
     unmasked_ids = input_ids[prompt_len:].tolist()
@@ -114,7 +125,7 @@ def _compute_decision_token_weights(
         return loss_weights
 
     loss_weights[prompt_len:] = boilerplate_weight
-    if diag_weight <= boilerplate_weight and decision_weight <= boilerplate_weight:
+    if diag_weight <= boilerplate_weight and decision_weight <= boilerplate_weight and not unsupervised_spans:
         return loss_weights
 
     pieces = [tokenizer.decode([tid], skip_special_tokens=False) for tid in unmasked_ids]
@@ -128,6 +139,19 @@ def _compute_decision_token_weights(
     ):
         for m in re.finditer(pat, recon, flags=re.IGNORECASE | re.DOTALL):
             sec1_spans.append((m.start(), m.end()))
+    for m in _V3_REGION_LINE_RE.finditer(recon):
+        sec1_spans.append((m.start(), m.end()))
+
+    zero_spans: list[tuple[int, int]] = []
+    if unsupervised_spans and target_text:
+        offset = recon.find(target_text)
+        if offset == -1:
+            offset = recon.find(target_text[:64])
+        if offset == -1:
+            # Cannot align safely: drop supervision of the whole target rather than train on unverified text.
+            zero_spans.append((0, len(recon)))
+        else:
+            zero_spans.extend((offset + int(a), offset + int(b)) for a, b in unsupervised_spans)
 
     dec_spans: list[tuple[int, int]] = []
     m2 = re.search(
@@ -153,7 +177,9 @@ def _compute_decision_token_weights(
         cursor = p_end
         if p_end <= p_start:
             continue
-        if any(p_start < s_end and p_end > s_start for s_start, s_end in dec_spans):
+        if any(p_start < s_end and p_end > s_start for s_start, s_end in zero_spans):
+            loss_weights[prompt_len + rel_i] = 0.0
+        elif any(p_start < s_end and p_end > s_start for s_start, s_end in dec_spans):
             loss_weights[prompt_len + rel_i] = decision_weight
         elif any(p_start < s_end and p_end > s_start for s_start, s_end in sec1_spans):
             loss_weights[prompt_len + rel_i] = diag_weight
@@ -259,18 +285,25 @@ class RulebookCXRDataset(Dataset):
 
         labels = input_ids.clone()
         labels[:prompt_len] = -100
+        target_text = messages[-1]["content"][0]["text"] if isinstance(messages[-1]["content"], list) else messages[-1]["content"]
         loss_weights = _compute_decision_token_weights(
             input_ids,
             prompt_len=prompt_len,
             tokenizer=self.processor.tokenizer,
             diag_weight=self.diag_weight,
             decision_weight=self.decision_weight,
+            target_text=target_text,
+            unsupervised_spans=item.get("target_mask_spans"),
         )
+        labels[loss_weights == 0.0] = -100  # unverified statements carry no gradient at all
 
         batch = {k: v[0] for k, v in full_inputs.items()}
         batch["labels"] = labels
         batch["loss_weights"] = loss_weights
-        batch["aux_targets"] = _labels_to_multihot(item.get("labels") or [])
+        if item.get("non_diagnostic"):
+            batch["aux_targets"] = torch.zeros(len(AUX_CLASSES), dtype=torch.float32)  # nothing visible, not "Normal"
+        else:
+            batch["aux_targets"] = _labels_to_multihot(item.get("labels") or [])
         return batch
 
 
@@ -324,6 +357,15 @@ def verify_loss_masking(dataset: RulebookCXRDataset, processor: Any) -> None:
 
     if not unmasked_ids:
         raise RuntimeError("Forensic check failed: 0 unmasked assistant target tokens found!")
+
+    v3_rows = [s for s in dataset.samples if s.get("rulebook_version", 2) >= 3]
+    if v3_rows:
+        masked_chars = sum(b - a for s in v3_rows for a, b in s.get("target_mask_spans") or [])
+        total_chars = sum(len(s["messages"][-1]["content"][0]["text"]) for s in v3_rows)
+        print(
+            f"[Evidence Check] v3 rulebook: {masked_chars / max(1, total_chars):.1%} of target characters are "
+            "unverified by their source labels and excluded from the loss."
+        )
 
     print("[Masking Check] Masked prompt tail  :", repr(processor.tokenizer.decode(masked_ids[-20:])))
     print("[Masking Check] Unmasked target head:", repr(processor.tokenizer.decode(unmasked_ids[:25])))
@@ -706,8 +748,10 @@ def evaluate_validation_compliance(
 
     with open(val_jsonl, encoding="utf-8") as f:
         all_rows = [json.loads(line) for line in f if line.strip()]
-    pure_rows = [r for r in all_rows if r.get("mode") == "pure"][:max_eval]
-    reject_rows = [r for r in all_rows if r.get("mode") == "cad_reject"][: max(1, max_eval // 2)]
+    pure_rows = [r for r in all_rows if r.get("mode") == "pure" and not r.get("non_diagnostic")][:max_eval]
+    reject_rows = [r for r in all_rows if r.get("mode") == "cad_reject" and not r.get("non_diagnostic")][: max(1, max_eval // 2)]
+    incomplete_rows = [r for r in all_rows if r.get("mode") == "cad_incomplete"][: max(1, max_eval // 3)]
+    nondiag_rows = [r for r in all_rows if r.get("non_diagnostic")][: max(1, max_eval // 3)]
     if not pure_rows and not reject_rows:
         pure_rows = all_rows[:max_eval]
 
@@ -727,8 +771,18 @@ def evaluate_validation_compliance(
     def _gt(row: dict[str, Any]) -> set[str]:
         return {c for c in (canonicalize_label(lbl) for lbl in row.get("labels") or []) if c}
 
+    def _side(zone: str | None) -> str | None:
+        z = (zone or "").lower()
+        if "bilateral" in z or ("right" in z and "left" in z):
+            return "bilateral"
+        return "right" if "right" in z else ("left" if "left" in z else None)
+
+    def _user_text(row: dict[str, Any]) -> str:
+        return " ".join(c.get("text", "") for c in row["messages"][1]["content"] if isinstance(c, dict))
+
     compliant = 0
     label_rows: list[dict[str, Any]] = []
+    side_total = side_ok = 0
     for row in pure_rows:
         try:
             pred_txt = _generate(row)
@@ -736,13 +790,38 @@ def evaluate_validation_compliance(
             print(f"[Audit] Skipping {row.get('image_path')}: {exc}")
             continue
         compliant += validate_rulebook_compliance(pred_txt)[0]
-        label_rows.append({"gt": _gt(row), "pred": set(parse_report_findings(pred_txt))})
+        pred = parse_report_findings(pred_txt)
+        label_rows.append({"gt": _gt(row), "pred": set(pred)})
+        for f in row.get("findings") or []:  # laterality only where the label has a grounded side
+            gt_side = _side(f.get("zone")) if f.get("grounded") else None
+            if gt_side and f["label"] in pred and _side(pred[f["label"]]):
+                side_total += 1
+                side_ok += _side(pred[f["label"]]) == gt_side
+
+    recovered = missed_total = 0
+    for row in incomplete_rows:
+        missed = _gt(row) - set(extract_cad_prompt_labels(_user_text(row)))
+        if not missed:
+            continue
+        try:
+            pred_txt = _generate(row)
+        except OSError:
+            continue
+        missed_total += len(missed)
+        recovered += len(missed & set(parse_report_findings(pred_txt)))
+
+    nondiag_ok = nondiag_total = 0
+    for row in nondiag_rows:
+        try:
+            pred_txt = _generate(row)
+        except OSError:
+            continue
+        nondiag_total += 1
+        nondiag_ok += is_non_diagnostic_report(pred_txt) and not parse_report_findings(pred_txt)
 
     rejected = reject_total = 0
     for row in reject_rows:
-        user_text = " ".join(
-            c.get("text", "") for c in row["messages"][1]["content"] if isinstance(c, dict)
-        )
+        user_text = _user_text(row)
         fake = set(extract_cad_prompt_labels(user_text)) - _gt(row)
         if not fake:
             continue
@@ -761,8 +840,12 @@ def evaluate_validation_compliance(
         "pure_rulebook_compliance": (compliant / len(label_rows)) if label_rows else 0.0,
     }
     metrics.update({f"pure_{k}": v for k, v in _report_label_metrics(label_rows).items()})
+    metrics["pure_laterality_accuracy"] = (side_ok / side_total) if side_total else float("nan")
     metrics["cad_reject_samples"] = float(reject_total)
     metrics["cad_false_alert_rejection"] = (rejected / reject_total) if reject_total else float("nan")
+    metrics["cad_missed_finding_recovery"] = (recovered / missed_total) if missed_total else float("nan")
+    metrics["non_diagnostic_samples"] = float(nondiag_total)
+    metrics["non_diagnostic_detection"] = (nondiag_ok / nondiag_total) if nondiag_total else float("nan")
     return metrics
 
 
@@ -791,8 +874,10 @@ def save_adapter_bundle(
     out_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(out_dir)
     processor.save_pretrained(out_dir)
+    version = int((extra_meta or {}).get("rulebook_version", 2))
     meta = {
-        "rulebook_format": "5-rule-system-v2.2",
+        "rulebook_format": "5-rule-system-v3-evidence-only" if version >= 3 else "5-rule-system-v2.2",
+        "rulebook_version": version,
         "adapt_vision": adapt_vision,
         "image_size": image_size,
         "do_image_splitting": False,
@@ -884,6 +969,11 @@ def main() -> None:
         augment=False,
     )
     verify_loss_masking(train_ds, processor)
+    versions = {int(s.get("rulebook_version", 2)) for s in train_ds.samples}
+    if len(versions) > 1:
+        raise RuntimeError(f"train.jsonl mixes rulebook versions {sorted(versions)}; rebuild the dataset with one version.")
+    rulebook_version = versions.pop()
+    print(f"[Trainer] Rulebook version {rulebook_version} (system prompt is embedded in the JSONL).")
 
     collate_fn = functools.partial(collate_single_or_padded, pad_token_id=pad_id)  # picklable for num_workers > 0
     train_loader = DataLoader(
@@ -1039,14 +1129,14 @@ def main() -> None:
                 if args.save_every_steps > 0 and opt_steps % args.save_every_steps == 0:
                     save_adapter_bundle(
                         model, processor, out_dir / "last", args.adapt_vision, args.image_size,
-                        {"epoch": epoch + 1, "opt_step": opt_steps, "checkpoint": "rolling"},
+                        {"epoch": epoch + 1, "opt_step": opt_steps, "checkpoint": "rolling", "rulebook_version": rulebook_version},
                     )
 
                 if args.dry_run_steps > 0 and opt_steps >= args.dry_run_steps:
                     break
 
         if args.dry_run_steps > 0 and opt_steps >= args.dry_run_steps:
-            save_adapter_bundle(model, processor, out_dir, args.adapt_vision, args.image_size, {"dry_run": True})
+            save_adapter_bundle(model, processor, out_dir, args.adapt_vision, args.image_size, {"dry_run": True, "rulebook_version": rulebook_version})
             print(f"[Trainer] Dry-run complete. Saved checkpoint to {out_dir}")
             break
 
@@ -1082,6 +1172,7 @@ def main() -> None:
                     "best_diag_val_loss": round(best_diag_val, 4),
                     "best_aux_macro_f1": round(val_m["aux_macro_f1"], 4),
                     "aux_loss_weight": args.aux_loss_weight,
+                    "rulebook_version": rulebook_version,
                 },
             )
             best_saved = True
@@ -1093,7 +1184,7 @@ def main() -> None:
 
     if not best_saved and args.dry_run_steps <= 0:
         # Every epoch produced a non-finite val loss: still leave a usable adapter behind.
-        save_adapter_bundle(model, processor, out_dir, args.adapt_vision, args.image_size, {"best_epoch": None})
+        save_adapter_bundle(model, processor, out_dir, args.adapt_vision, args.image_size, {"best_epoch": None, "rulebook_version": rulebook_version})
         print(f"[Trainer] WARNING: no finite validation loss was ever recorded; saved final weights to {out_dir}")
     elif best_saved:
         if _reload_best_adapter(model, out_dir):

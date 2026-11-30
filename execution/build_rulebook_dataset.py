@@ -56,7 +56,29 @@ SYSTEM_RULEBOOK = (
     "2. Spatial Localization\n"
     "3. Clinical Impression"
 )
+# v3 rulebook (evidence-only). Selected automatically for adapters whose rulebook_v2.json says version 3.
+SYSTEM_RULEBOOK_V3 = (
+    "You are a chest X-ray reading assistant following the 5-Rule Clinical Rulebook:\n"
+    "1. Systematic Search: review lines and devices, lungs, pleura, heart and mediastinum, and bones, in that order.\n"
+    "2. Observation Before Etiology: describe what is visible before naming a diagnosis.\n"
+    "3. Spatial Grounding: give the side and lung zone of every positive finding.\n"
+    "4. Explicit Negatives: state when pneumothorax, pleural effusion, consolidation, pulmonary edema, "
+    "or fracture is not seen.\n"
+    "5. Evidence Only: report only what is visible on this image. Never mention prior studies, comparisons, "
+    "measurements, or clinical history, and never repeat a CAD alert that the image does not show. "
+    "If the image is not a diagnostic chest radiograph, say that it is non-diagnostic.\n\n"
+    "Format the report in these exact 3 sections:\n"
+    "1. Systematic Visual Findings\n"
+    "2. Spatial Localization\n"
+    "3. Clinical Impression"
+)
+LATEST_RULEBOOK_VERSION = 3
 PURE_USER_PROMPT = "Analyze this chest X-ray step-by-step according to the 5-Rule Clinical Rulebook."
+
+
+def system_prompt_for(rulebook_version: int) -> str:
+    """System prompt an adapter was trained with (v2 and v3 differ; user prompts are shared)."""
+    return SYSTEM_RULEBOOK_V3 if int(rulebook_version) >= 3 else SYSTEM_RULEBOOK
 NO_CAD_FINDINGS_SUMMARY = "No acute cardiopulmonary pathology detected above Dual-Gate threshold"
 MAX_CAD_PROMPT_FINDINGS = 4
 
@@ -267,6 +289,15 @@ PATHOLOGY_ONTOLOGY: dict[str, dict[str, Any]] = {
         "urgency": 7,
         "default_zone": "mediastinum / thoracic wall",
     },
+}
+
+# Labels whose location is anatomically fixed, so the zone text is never a guess.
+_MIDLINE_LABELS = {"Cardiomegaly", "Enlarged Cardiomediastinum", "Mediastinal Shift", "Aortic Enlargement", "Hernia"}
+
+# v3 observations: no measurements or thresholds the model cannot read off a radiograph.
+_V3_OBSERVATION_OVERRIDES = {
+    "Cardiomegaly": "transverse enlargement of the cardiac silhouette relative to the thoracic width",
+    "Mass": "a discrete rounded or lobulated focal opacity, larger than a nodule",
 }
 
 _ALIAS_TO_CANONICAL: dict[str, str] = {}
@@ -511,7 +542,26 @@ def build_rulebook_target(
     )
 
 
-def validate_rulebook_compliance(report: str) -> tuple[bool, list[str]]:
+NON_DIAGNOSTIC_REPORT = (
+    "1. Systematic Visual Findings:\n"
+    "The image is non-diagnostic: no interpretable chest anatomy is visible, so no structure can be assessed.\n\n"
+    "2. Spatial Localization:\n"
+    "Not assessable.\n\n"
+    "3. Clinical Impression:\n"
+    "Non-diagnostic image. No radiographic findings can be reported; repeat imaging is required."
+)
+_EXPLICIT_NEGATIVE_RE = re.compile(
+    r"\bno (?:radiographic evidence of|acute|pneumothorax|pleural effusion|focal consolidation|"
+    r"pulmonary edema|pulmonary nodule|support devices)\b|\bnormal cardiac size\b",
+    flags=re.IGNORECASE,
+)
+
+
+def is_non_diagnostic_report(report: str) -> bool:
+    return "non-diagnostic" in (report or "").lower()
+
+
+def validate_rulebook_compliance(report: str, require_negative: bool = True) -> tuple[bool, list[str]]:
     """Programmatically audits a generated/target report against the 5-rule protocol."""
     errors: list[str] = []
     required_headers = [
@@ -526,8 +576,7 @@ def validate_rulebook_compliance(report: str) -> tuple[bool, list[str]]:
     if all(p != -1 for p in positions) and not (positions[0] < positions[1] < positions[2]):
         errors.append("Sections out of order (Observation must precede Impression).")
 
-    lower = report.lower()
-    if "no radiographic evidence of" not in lower and "no acute" not in lower:
+    if require_negative and not is_non_diagnostic_report(report) and not _EXPLICIT_NEGATIVE_RE.search(report):
         errors.append("Missing explicit negative statement (Rule 4).")
 
     return (len(errors) == 0), errors
@@ -600,6 +649,31 @@ def parse_report_findings(report: str) -> dict[str, str | None]:
     return found
 
 
+def check_report_consistency(report: str) -> list[str]:
+    """
+    Internal-consistency check for a generated report (no image needed): every finding in the
+    Impression must be localized in Section 2 and vice versa, and Section 2/3 must not assert
+    a finding that Section 1 explicitly negates.
+    """
+    if is_non_diagnostic_report(report):
+        return []
+    sections = split_report_sections(report)
+    loc = set(clinical_names_to_labels(sections["localization"]))
+    imp = set(clinical_names_to_labels(sections["impression"]))
+    problems: list[str] = []
+    if imp - loc:
+        problems.append("Impression names finding(s) missing from Spatial Localization: " + ", ".join(sorted(imp - loc)))
+    if loc - imp:
+        problems.append("Spatial Localization lists finding(s) missing from the Impression: " + ", ".join(sorted(loc - imp)))
+    negated_text = " ".join(
+        m.group(0) for m in re.finditer(r"(?:^|(?<=[.:]\s))No [^.\n]*", sections["findings"], flags=re.MULTILINE)
+    )
+    negated = {c for c in clinical_names_to_labels(negated_text)}
+    if (loc | imp) & negated:
+        problems.append("Finding(s) both asserted and negated: " + ", ".join(sorted((loc | imp) & negated)))
+    return problems
+
+
 def extract_cad_prompt_labels(user_text: str) -> list[str]:
     """Recovers the canonical labels named in a 'Candidate Ensemble CAD findings: ...' prompt."""
     match = re.search(r"Candidate Ensemble CAD findings:\s*(.+?)\.\n", user_text, flags=re.DOTALL)
@@ -609,10 +683,198 @@ def extract_cad_prompt_labels(user_text: str) -> list[str]:
 
 
 # =====================================================================
+# 3b. v3 EVIDENCE-ONLY TARGETS (statement-level supervision)
+# =====================================================================
+# Region-by-region Section 1 (short, fixed order) — long narrative context measurably reduces
+# image reliance, so each region gets one short line. Each negative phrase lists the label sets
+# that verify it (any alternative fully verified-absent) and the positives that suppress it.
+_V3_REGIONS: list[tuple[str, set[str], list[tuple[str, list[set[str]], set[str]]]]] = [
+    ("Lines and devices", {"Support Devices"}, [
+        ("No support devices are visible.", [{"Support Devices"}], {"Support Devices"}),
+    ]),
+    ("Lungs", {
+        "Consolidation", "Pneumonia", "Lung Opacity", "Infiltration", "Edema", "Atelectasis", "Mass", "Nodule",
+        "Lung Lesion", "Lung Cavity", "Lung Cyst", "Emphysema", "Fibrosis", "ILD", "Calcification",
+    }, [
+        ("No focal consolidation.", [{"Consolidation", "Lung Opacity"}, {"Consolidation", "Pneumonia"}],
+         {"Consolidation", "Pneumonia", "Lung Opacity", "Infiltration"}),
+        ("No pulmonary nodule or mass.", [{"Nodule", "Mass"}, {"Lung Lesion"}], {"Nodule", "Mass", "Lung Lesion"}),
+        ("No pulmonary edema.", [{"Edema"}], {"Edema"}),
+    ]),
+    ("Pleura", {"Pneumothorax", "Effusion", "Pleural Thickening"}, [
+        ("No pneumothorax.", [{"Pneumothorax"}], {"Pneumothorax"}),
+        ("No pleural effusion.", [{"Effusion"}], {"Effusion"}),
+    ]),
+    ("Heart and mediastinum", {
+        "Cardiomegaly", "Enlarged Cardiomediastinum", "Aortic Enlargement", "Mediastinal Shift", "Hernia",
+    }, [
+        ("Normal cardiac size.", [{"Cardiomegaly"}], {"Cardiomegaly"}),
+    ]),
+    ("Bones", {"Fracture"}, [
+        ("No acute fracture is visible.", [{"Fracture"}], {"Fracture"}),
+    ]),
+]
+V3_REGION_NAMES = [r[0] for r in _V3_REGIONS] + ["CAD check"]
+
+
+class _TargetWriter:
+    """Accumulates target text and records character spans that must NOT be supervised."""
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.length = 0
+        self.unsupervised: list[list[int]] = []
+
+    def add(self, text: str, supervised: bool = True) -> None:
+        if not text:
+            return
+        if not supervised:
+            if self.unsupervised and self.unsupervised[-1][1] == self.length:
+                self.unsupervised[-1][1] += len(text)  # merge adjacent spans
+            else:
+                self.unsupervised.append([self.length, self.length + len(text)])
+        self.parts.append(text)
+        self.length += len(text)
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def resolve_label_scope(record: dict[str, Any]) -> set[str]:
+    """Classes the record's source verifies (positive or absent). Missing scope -> positives only."""
+    scope = record.get("label_scope")
+    positives = {f["label"] for f in record.get("findings") or []}
+    if scope == "all":
+        return set(PATHOLOGY_ONTOLOGY)
+    if not scope or scope == "positives_only":
+        return positives
+    return {c for c in (canonicalize_label(str(x)) or str(x) for x in scope) if c in PATHOLOGY_ONTOLOGY} | positives
+
+
+def verified_negatives(record: dict[str, Any]) -> set[str]:
+    positives = {f["label"] for f in record.get("findings") or []}
+    return resolve_label_scope(record) - positives
+
+
+def _dedup_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: dict[str, dict[str, Any]] = {}
+    for item in findings:
+        canon = canonicalize_label(item["label"])
+        if not canon:
+            continue
+        zone = item.get("zone") or PATHOLOGY_ONTOLOGY[canon]["default_zone"]
+        grounded = bool(item.get("grounded", True)) and bool(item.get("zone"))
+        entry = deduped.setdefault(canon, {"canon": canon, "zones": [], "grounded": False,
+                                           "urgency": PATHOLOGY_ONTOLOGY[canon]["urgency"]})
+        if zone not in entry["zones"]:
+            entry["zones"].append(zone)
+        entry["grounded"] = entry["grounded"] or grounded
+    return sorted(deduped.values(), key=lambda x: x["urgency"])
+
+
+def build_rulebook_target_v3(
+    record: dict[str, Any],
+    rejected_cad: list[tuple[str, str]] | None = None,
+    missed_cad: list[str] | None = None,
+) -> tuple[str, list[list[int]]]:
+    """
+    Evidence-only v3 target. Returns (report_text, unsupervised_char_spans).
+
+    Every statement is supervised only if the dataset label supports it:
+      - positives: always (zones only when grounded by a box/mask/side annotation),
+      - negatives: only for classes the source verifies as absent (`label_scope`),
+      - "normal" summary lines: only when every region negative is verified.
+    No measurements, priors or airway claims are ever emitted.
+    `rejected_cad`: [(canon, zone)] false CAD alerts (must be verified-absent classes).
+    `missed_cad`: canons that were present but omitted from the CAD prompt.
+    """
+    findings = _dedup_findings(record.get("findings") or [])
+    present = {f["canon"] for f in findings}
+    negatives = verified_negatives(record)
+    w = _TargetWriter()
+
+    def zone_text(entry: dict[str, Any]) -> tuple[str, bool]:
+        return " and ".join(entry["zones"][:2]), entry["grounded"]
+
+    w.add("1. Systematic Visual Findings:\n")
+    all_region_negatives_verified = True
+    any_negative_emitted = False
+    for region, region_classes, neg_items in _V3_REGIONS:
+        w.add(f"{region}: ")
+        first = True
+        for entry in findings:
+            if entry["canon"] not in region_classes:
+                continue
+            meta = PATHOLOGY_ONTOLOGY[entry["canon"]]
+            obs = _V3_OBSERVATION_OVERRIDES.get(entry["canon"], meta["observation"])
+            zt, grounded = zone_text(entry)
+            w.add(("" if first else " ") + f"Visual inspection shows {obs} within the ")
+            w.add(zt, supervised=grounded)
+            w.add(f" ({meta['clinical_name']}).")
+            first = False
+        for phrase, verify_alts, suppressed_by in neg_items:
+            if present & suppressed_by:
+                continue
+            verified = any(alt <= negatives for alt in verify_alts)
+            all_region_negatives_verified &= verified
+            any_negative_emitted = True
+            w.add(("" if first else " ") + phrase, supervised=verified)
+            first = False
+        if first:
+            w.add("No abnormality identified.", supervised=False)
+        w.add("\n")
+
+    for canon, zone in rejected_cad or []:
+        meta = PATHOLOGY_ONTOLOGY[canon]
+        w.add(
+            f"CAD check: CAD flagged suspected {meta['clinical_name']} at the {zone}; however, direct visual "
+            f"evaluation does not substantiate this alert, showing {meta['neg_visual']}.\n"
+        )
+    for canon in missed_cad or []:
+        entry = next(e for e in findings if e["canon"] == canon)
+        zt, grounded = zone_text(entry)
+        w.add(f"CAD check: CAD did not flag the {PATHOLOGY_ONTOLOGY[canon]['clinical_name']} within the ")
+        w.add(zt, supervised=grounded)
+        w.add(", which is visible on direct inspection.\n")
+
+    w.add("\n2. Spatial Localization:\n")
+    if not findings:
+        w.add("No focal abnormality to localize.", supervised=all_region_negatives_verified)
+        w.add("\n\n3. Clinical Impression:\n")
+        w.add("No acute cardiopulmonary abnormality identified on this frontal chest radiograph.",
+              supervised=all_region_negatives_verified)
+    else:
+        for i, entry in enumerate(findings):
+            zt, grounded = zone_text(entry)
+            w.add(("; " if i else "") + f"{PATHOLOGY_ONTOLOGY[entry['canon']]['clinical_name'].capitalize()}: ")
+            w.add(zt, supervised=grounded)
+        w.add(".\n\n3. Clinical Impression:\n")
+        for i, entry in enumerate(findings, start=1):
+            zt, grounded = zone_text(entry)
+            w.add(f"{i}. Radiographic findings are consistent with {PATHOLOGY_ONTOLOGY[entry['canon']]['clinical_name']} involving the ")
+            w.add(zt, supervised=grounded)
+            w.add(".\n")
+        w.add("Clinical correlation is recommended.")
+
+    text = w.text
+    ok, errs = validate_rulebook_compliance(text, require_negative=any_negative_emitted)
+    if not ok:
+        raise ValueError(f"v3 target failed rulebook validation: {errs}")
+    return text, w.unsupervised
+
+
+# =====================================================================
 # 4. DISK-SAFE STREAMING DATASET LOADERS
 # =====================================================================
 # Verified 0-indexed pixel IDs for natealberti/ChestX-Det masks (10=Nodule missing & merged into 12 upstream;
 # ID 12 is intentionally excluded from mask fallback so Nodules are NEVER mislabeled as Pneumothorax).
+# Classes ChestX-Det annotates exhaustively (absence of a box == verified absent).
+CHESTX_DET_SCOPE: set[str] = {
+    "Atelectasis", "Calcification", "Cardiomegaly", "Consolidation", "Nodule", "Effusion",
+    "Emphysema", "Fibrosis", "Fracture", "Mass", "Pleural Thickening", "Pneumothorax",
+}
+
 CHESTX_DET_ID2LABEL: dict[int, str] = {
     0: "Atelectasis",
     1: "Calcification",
@@ -807,15 +1069,17 @@ def _findings_from_deepwise_item(item: dict[str, Any], img_w: int, img_h: int) -
         if box is not None:
             eff_w = max(float(img_w), float(box[2]), 1.0)
             eff_h = max(float(img_h), float(box[3]), 1.0)
-            zone = bbox_to_anatomical_zone(box, canon, img_w=eff_w, img_h=eff_h)
+            by_canon[canon].append(bbox_to_anatomical_zone(box, canon, img_w=eff_w, img_h=eff_h))
         else:
-            zone = PATHOLOGY_ONTOLOGY[canon]["default_zone"]
-        by_canon[canon].append(zone)
+            by_canon.setdefault(canon, [])
 
     findings: list[dict[str, Any]] = []
     for canon, zones in by_canon.items():
+        if not zones:
+            findings.append({"label": canon, "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"], "grounded": False})
+            continue
         for z in _merge_component_zones(zones, canon):
-            findings.append({"label": canon, "zone": z})
+            findings.append({"label": canon, "zone": z, "grounded": True})
     return findings
 
 
@@ -870,7 +1134,7 @@ def load_chestx_det_hf(
                 comp_boxes = _extract_mask_boxes(lbl_arr == uid_int, min_pixels=16)
                 comp_zones = [bbox_to_anatomical_zone(b, canon, img_w=img_w, img_h=img_h) for b in comp_boxes]
                 for z in _merge_component_zones(comp_zones, canon):
-                    findings.append({"label": canon, "zone": z})
+                    findings.append({"label": canon, "zone": z, "grounded": True})
 
         mask_sigs.append((len(uniq_set) == 0, 2 in uniq_set, 5 in uniq_set, img_w, img_h))
         records.append({
@@ -878,6 +1142,8 @@ def load_chestx_det_hf(
             "group_id": f"chestx_det_{split}_{idx:06d}",
             "image_path": img_file,
             "findings": findings,
+            # Mask fallback cannot see Nodule (merged upstream) or Pneumothorax (corrupted ID 12).
+            "label_scope": sorted(CHESTX_DET_SCOPE - {"Nodule", "Pneumothorax"}),
         })
         if len(records) % 250 == 0:
             print(f"  [ChestX-Det-{split}] {len(records)} cached...", flush=True)
@@ -897,6 +1163,7 @@ def load_chestx_det_hf(
             if empty_ok >= 0.99 and cardio_ok >= 0.98 and eff_ok >= 0.95:
                 for rec, sig, it in zip(records, mask_sigs, cand):
                     rec["findings"] = _findings_from_deepwise_item(it, sig[3], sig[4])
+                    rec["label_scope"] = sorted(CHESTX_DET_SCOPE)
                 print(
                     f"[Loader] ChestX-Det ({split}): VERIFIED 1-to-1 official Deepwise JSON ({order_name}: "
                     f"empty={empty_ok:.1%}, cardio={cardio_ok:.1%}, eff={eff_ok:.1%}) -> uncorrupted 13-class boxes active!",
@@ -950,21 +1217,31 @@ def load_chexpert_hf(
 
         findings = []
         has_uncertain = False
+        scope: set[str] = set()
+        uncertain: set[str] = set()
+        no_finding = row.get("No Finding") == 3 or str(row.get("No Finding")).strip() == "3"
         for col in chex_cols:
-            val = row.get(col)
-            if val == 3 or str(val).strip() == "3":
-                canon = canonicalize_label(col)
+            val = str(row.get(col)).strip()
+            canon = canonicalize_label(col)
+            if val == "3":
                 if canon:
+                    # CheXpert has no localization: the default zone is NOT grounded (never supervised).
                     findings.append({
                         "label": canon,
                         "zone": PATHOLOGY_ONTOLOGY[canon]["default_zone"],
+                        "grounded": canon in _MIDLINE_LABELS,
                     })
-            elif val == 1 or str(val).strip() == "1":
+                    scope.add(canon)
+            elif val == "1":
                 has_uncertain = True
+                if canon:
+                    uncertain.add(canon)
+            elif canon and (val == "2" or (no_finding and val in ("0", "None", ""))):
+                scope.add(canon)  # explicitly negative in the report (or study labeled "No Finding")
 
-        no_finding = row.get("No Finding") == 3 or str(row.get("No Finding")).strip() == "3"
         if not findings and (not no_finding or has_uncertain):
             continue
+        scope -= uncertain
 
         img_file = _save_resized_image(pil_img, out_img_dir / f"chexpert_{idx:06d}.jpg", image_size)
         raw_path = str(row.get("Path") or row.get("path") or "")
@@ -976,6 +1253,7 @@ def load_chexpert_hf(
             "group_id": group_id,
             "image_path": img_file,
             "findings": findings,
+            "label_scope": sorted(scope),
         })
         if len(records) % 500 == 0:
             print(f"  [CheXpert] {len(records)} cached...", flush=True)
@@ -1074,12 +1352,14 @@ def load_padchest_gr_hf(
                 mapped_any = True
                 if first_box is not None:
                     zone = bbox_to_anatomical_zone(first_box, canon, img_w=img_w, img_h=img_h)
+                    grounded = True
                 else:
                     zone = _normalize_padchest_zone(loc_str, canon)
+                    grounded = zone != PATHOLOGY_ONTOLOGY[canon]["default_zone"] or canon in _MIDLINE_LABELS
                 pair = (canon, zone)
                 if pair not in entry["_seen_pairs"]:
                     entry["_seen_pairs"].add(pair)
-                    entry["findings"].append({"label": canon, "zone": zone})
+                    entry["findings"].append({"label": canon, "zone": zone, "grounded": grounded})
             else:
                 entry["_has_unmapped_abn"] = True
 
@@ -1096,6 +1376,8 @@ def load_padchest_gr_hf(
                 "image_path": entry["image_path"],
                 "findings": entry["findings"],
                 "note": None,
+                # Unmapped abnormal sentences exist -> only the mapped positives are verified.
+                "label_scope": "positives_only" if entry["_has_unmapped_abn"] else "all",
             })
         elif entry["_explicit_normal"] and not entry["_has_unmapped_abn"]:
             records.append({
@@ -1104,6 +1386,7 @@ def load_padchest_gr_hf(
                 "image_path": entry["image_path"],
                 "findings": [],
                 "note": None,
+                "label_scope": "all",
             })
         else:
             skipped_unmapped += 1
@@ -1155,11 +1438,12 @@ def load_siim_pneumo_hf(
             if comp_boxes:
                 zones = [bbox_to_anatomical_zone(b, "Pneumothorax", img_w=img_w, img_h=img_h) for b in comp_boxes]
                 for z in _merge_component_zones(zones, "Pneumothorax"):
-                    findings.append({"label": "Pneumothorax", "zone": z})
+                    findings.append({"label": "Pneumothorax", "zone": z, "grounded": True})
             else:
                 findings.append({
                     "label": "Pneumothorax",
                     "zone": PATHOLOGY_ONTOLOGY["Pneumothorax"]["default_zone"],
+                    "grounded": False,
                 })
 
         records.append({
@@ -1167,6 +1451,8 @@ def load_siim_pneumo_hf(
             "group_id": f"siim_pneumo_{split}_{idx:06d}",
             "image_path": img_file,
             "findings": findings,
+            # A SIIM "negative" only means "no pneumothorax"; it is NOT a normal chest.
+            "label_scope": ["Pneumothorax"],
         })
         if len(records) % 500 == 0:
             print(f"  [SIIM-Pneumothorax-{split}] {len(records)} cached...", flush=True)
@@ -1251,10 +1537,11 @@ def load_vindr_csv(
         if img_path is None:
             continue
         img_size = image_size_from_header(img_path)
-        findings = [
-            {"label": it["label"], "zone": _zone_for_box(it["bbox"], it["label"], img_size)}
-            for it in raw_items
-        ]
+        findings = []
+        for it in raw_items:
+            zone = _zone_for_box(it["bbox"], it["label"], img_size)
+            grounded = zone != PATHOLOGY_ONTOLOGY[it["label"]]["default_zone"] or it["label"] in _MIDLINE_LABELS
+            findings.append({"label": it["label"], "zone": zone, "grounded": grounded})
         cached = _cache_local_image(img_path, img_cache_dir, "vindr", image_size)
         if cached is None:
             continue
@@ -1263,6 +1550,7 @@ def load_vindr_csv(
             "group_id": f"vindr_{img_id}",
             "image_path": cached,
             "findings": findings,
+            "label_scope": sorted(set(PATHOLOGY_ONTOLOGY) - {"Support Devices"}),
         })
         if len(records) % 500 == 0:
             print(f"  [VinDr-CXR] {len(records)} cached...", flush=True)
@@ -1297,11 +1585,13 @@ def load_generic_jsonl(
                 if not canon:
                     continue
                 zone = f_item.get("zone")
+                grounded = bool(zone)
                 if not zone:
                     if img_size is None:
                         img_size = image_size_from_header(img_path)
                     zone = _zone_for_box(f_item.get("bbox"), canon, img_size)
-                norm_findings.append({"label": canon, "zone": zone})
+                    grounded = zone != PATHOLOGY_ONTOLOGY[canon]["default_zone"] or canon in _MIDLINE_LABELS
+                norm_findings.append({"label": canon, "zone": zone, "grounded": grounded})
             cached = _cache_local_image(img_path, img_cache_dir, "custom", image_size)
             if cached is None:
                 continue
@@ -1311,6 +1601,8 @@ def load_generic_jsonl(
                 "image_path": cached,
                 "findings": norm_findings,
                 "note": item.get("note"),
+                # "all" only if the manifest says its labels are exhaustive; otherwise never assert negatives.
+                "label_scope": item.get("label_scope") or ("all" if item.get("exhaustive") else "positives_only"),
             })
     print(f"[Loader] Custom JSONL: loaded {len(records)} studies", flush=True)
     return records
@@ -1605,6 +1897,187 @@ def _emit_three_mode_samples(
     return samples
 
 
+# ---------------------------------------------------------------------
+# v3 sample formatting: evidence-verified CAD distractors, CAD misses, non-diagnostic images
+# ---------------------------------------------------------------------
+def _fake_alert(canon: str, rng: random.Random) -> tuple[str, str]:
+    meta = PATHOLOGY_ONTOLOGY[canon]
+    return canon, rng.choice(_DISTRACTOR_ZONES.get(canon, [meta["default_zone"]]))
+
+
+def _summary_from(items: list[tuple[str, str]]) -> str:
+    return "; ".join(f"{PATHOLOGY_ONTOLOGY[c]['clinical_name']} at {z}" for c, z in items) or NO_CAD_FINDINGS_SUMMARY
+
+
+def format_vlm_chat_sample_v3(
+    record: dict[str, Any],
+    mode: str = "pure",
+    rng: random.Random | None = None,
+    class_weights: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """
+    v3 evidence-only sample. Modes:
+      pure            image only
+      cad_aligned     CAD prompt lists the true findings
+      cad_reject      CAD prompt adds false alert(s), drawn ONLY from classes the source verifies absent
+      cad_incomplete  CAD prompt omits >= 1 true finding; the target still reports it (CAD misses happen)
+    Non-diagnostic records always get NON_DIAGNOSTIC_REPORT, even when CAD alerts are supplied.
+    Falls back to 'pure' when a mode cannot be built honestly (e.g. no verified-absent distractor).
+    """
+    rng = rng or random.Random(42)
+    findings = record.get("findings") or []
+    true_items = [(f["label"], f.get("zone") or PATHOLOGY_ONTOLOGY[f["label"]]["default_zone"]) for f in findings]
+    subtype: str | None = None
+    rejected: list[tuple[str, str]] = []
+    missed: list[str] = []
+
+    if record.get("non_diagnostic"):
+        if mode == "pure":
+            user_text = PURE_USER_PROMPT
+        else:
+            mode = "cad_reject"
+            k = 2 if rng.random() < 0.3 else 1
+            user_text = build_cad_prompt(_summary_from([_fake_alert(c, rng) for c in rng.sample(_DISTRACTOR_POOL, k)]))
+            subtype = "non_diagnostic"
+        target, spans = NON_DIAGNOSTIC_REPORT, []
+    else:
+        if mode == "cad_reject":
+            pool = [c for c in _DISTRACTOR_POOL if c in verified_negatives(record)]
+            if not pool:
+                mode = "pure"
+            else:
+                k = 2 if (not findings and len(pool) >= 2 and rng.random() < 0.25) else 1
+                rejected = [_fake_alert(c, rng) for c in _sample_weighted_distractors(pool, rng, k=k, class_weights=class_weights)]
+                if not findings:
+                    subtype, cad_items = "normal_fp", list(rejected)
+                elif rng.random() < 0.5:
+                    subtype, cad_items = "abnormal_full_fp", list(rejected)
+                else:
+                    subtype, cad_items = "abnormal_distractor", true_items[:3] + rejected
+                    rng.shuffle(cad_items)
+                user_text = build_cad_prompt(_summary_from(cad_items))
+        if mode == "cad_incomplete":
+            canons = list(dict.fromkeys(c for c, _ in true_items))
+            if not canons:
+                mode = "pure"
+            else:
+                n_missed = rng.randint(1, len(canons))
+                missed = rng.sample(canons, n_missed)
+                kept = [(c, z) for c, z in true_items if c not in missed][:MAX_CAD_PROMPT_FINDINGS]
+                subtype = "all_missed" if not kept else "partial_missed"
+                user_text = build_cad_prompt(_summary_from(kept))
+        if mode == "cad_aligned":
+            user_text = build_cad_prompt(_summary_from(true_items[:MAX_CAD_PROMPT_FINDINGS]))
+        if mode == "pure":
+            user_text = PURE_USER_PROMPT
+        elif mode not in ("cad_aligned", "cad_reject", "cad_incomplete"):
+            raise ValueError(f"Unsupported mode: {mode}")
+        target, spans = build_rulebook_target_v3(record, rejected_cad=rejected, missed_cad=missed)
+
+    return {
+        "source": record.get("source", "unknown"),
+        "group_id": record.get("group_id", ""),
+        "image_path": record["image_path"],
+        "labels": [f["label"] for f in findings],
+        "findings": [{"label": f["label"], "zone": f.get("zone"), "grounded": bool(f.get("grounded", True))} for f in findings],
+        "non_diagnostic": bool(record.get("non_diagnostic")),
+        "mode": mode,
+        "rejection_subtype": subtype,
+        "cad_conditioned": mode != "pure",
+        "rulebook_version": 3,
+        "target_mask_spans": spans,
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": SYSTEM_RULEBOOK_V3}]},
+            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": user_text}]},
+            {"role": "assistant", "content": [{"type": "text", "text": target}]},
+        ],
+    }
+
+
+def _emit_mode_mix_v3(records: list[dict[str, Any]], seed: int = 42) -> list[dict[str, Any]]:
+    """
+    v3 mix. Abnormal: 45% pure / 15% CAD-aligned / 25% CAD-reject / 15% CAD-incomplete.
+    Normal: 45% pure / 10% aligned / 45% reject. Non-diagnostic: 50% pure / 50% fake CAD alerts.
+    Pure-image samples stay the plurality so the model cannot learn to read the CAD prompt instead of the image.
+    """
+    rng = random.Random(seed)
+    pos_counts: Counter[str] = Counter(f["label"] for r in records for f in r.get("findings") or [])
+    avg_c = (sum(pos_counts.values()) / max(1, len(pos_counts))) if pos_counts else 1.0
+    class_weights = {c: max(0.35, float(pos_counts.get(c, 0)) / max(1.0, avg_c)) for c in _DISTRACTOR_POOL}
+
+    samples: list[dict[str, Any]] = []
+    for rec in records:
+        r = rng.random()
+        if rec.get("non_diagnostic"):
+            mode = "pure" if r < 0.5 else "cad_reject"
+        elif not rec.get("findings"):
+            mode = "pure" if r < 0.45 else ("cad_aligned" if r < 0.55 else "cad_reject")
+        else:
+            mode = ("pure" if r < 0.45 else "cad_aligned" if r < 0.60
+                    else "cad_reject" if r < 0.85 else "cad_incomplete")
+        samples.append(format_vlm_chat_sample_v3(rec, mode=mode, rng=rng, class_weights=class_weights))
+    rng.shuffle(samples)
+    return samples
+
+
+def make_non_diagnostic_records(
+    records: list[dict[str, Any]],
+    ratio: float,
+    img_cache_dir: str,
+    split_name: str,
+    seed: int = 42,
+    image_size: int = 512,
+) -> list[dict[str, Any]]:
+    """
+    Hard-negative images that contain no interpretable chest anatomy (patch-shuffled radiograph,
+    uniform field, pure noise). Teaching the model to answer "non-diagnostic" for these is a
+    direct visual-reliance signal: a model that ignores pixels cannot get them right.
+    """
+    import numpy as np
+    from PIL import Image
+
+    n = int(round(len(records) * ratio))
+    if n <= 0 or not records:
+        return []
+    rng = random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+    out_dir = Path(img_cache_dir) / f"non_diagnostic_{split_name}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kinds = ("patch_shuffle", "uniform", "noise")
+    made: list[dict[str, Any]] = []
+    for i in range(n):
+        kind = kinds[i % len(kinds)]
+        out_path = out_dir / f"{split_name}_{kind}_{i:05d}.jpg"
+        if not out_path.exists():
+            if kind == "patch_shuffle":
+                src = rng.choice(records)["image_path"]
+                try:
+                    with Image.open(src) as im:
+                        arr = np.asarray(im.convert("L").resize((image_size, image_size)))
+                except OSError:
+                    continue
+                g = 8
+                ps = image_size // g
+                tiles = [arr[r * ps:(r + 1) * ps, c * ps:(c + 1) * ps] for r in range(g) for c in range(g)]
+                order = np_rng.permutation(len(tiles))
+                rows = [np.concatenate([tiles[order[r * g + c]] for c in range(g)], axis=1) for r in range(g)]
+                arr = np.concatenate(rows, axis=0)
+            elif kind == "uniform":
+                arr = np.full((image_size, image_size), int(np_rng.integers(0, 256)), dtype=np.uint8)
+            else:
+                arr = np_rng.integers(0, 256, (image_size, image_size), dtype=np.uint8)
+            Image.fromarray(arr.astype(np.uint8)).convert("RGB").save(out_path, format="JPEG", quality=95)
+        made.append({
+            "source": f"synthetic-non-diagnostic-{kind}",
+            "group_id": f"nondiag_{split_name}_{i:05d}",
+            "image_path": str(out_path),
+            "findings": [],
+            "label_scope": [],
+            "non_diagnostic": True,
+        })
+    return made
+
+
 def export_holdout_benchmarks(
     holdout_dir: str,
     img_cache_dir: str,
@@ -1670,6 +2143,10 @@ def main() -> None:
     parser.add_argument("--export-holdout-dir", type=str, default=None, help="Optionally export unseen ChestX-Det/PadChest-GR test holdout.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke-sample", action="store_true", help="Generate a tiny demo dataset from local image.")
+    parser.add_argument("--rulebook-version", type=int, choices=[2, 3], default=LATEST_RULEBOOK_VERSION,
+                        help="3 = evidence-only targets (default). 2 = legacy format of already-trained v2 adapters.")
+    parser.add_argument("--non-diagnostic-ratio", type=float, default=0.03,
+                        help="v3 only: fraction of extra synthetic non-diagnostic images (visual-reliance hard negatives).")
     args = parser.parse_args()
 
     if args.export_holdout_dir:
@@ -1685,13 +2162,14 @@ def main() -> None:
         if not os.path.exists(sample_img):
             raise FileNotFoundError(f"Smoke test image missing: {sample_img}")
         records = [
-            {"source": "smoke_normal", "group_id": "smoke_1", "image_path": sample_img, "findings": []},
+            {"source": "smoke_normal", "group_id": "smoke_1", "image_path": sample_img, "findings": [],
+             "label_scope": "all"},
             {"source": "smoke_aortic", "group_id": "smoke_2", "image_path": sample_img, "findings": [
-                {"label": "Aortic Enlargement", "zone": "superior mediastinum / left aortic arch"}
-            ]},
+                {"label": "Aortic Enlargement", "zone": "superior mediastinum / left aortic arch", "grounded": True}
+            ], "label_scope": "all"},
             {"source": "smoke_ptx", "group_id": "smoke_3", "image_path": sample_img, "findings": [
-                {"label": "Pneumothorax", "zone": "right apical pleural space"}
-            ]},
+                {"label": "Pneumothorax", "zone": "right apical pleural space", "grounded": True}
+            ], "label_scope": "all"},
         ]
     else:
         if args.chestx_det:
@@ -1750,8 +2228,25 @@ def main() -> None:
             seed=args.seed,
         )
 
-    # 2. Emit 3-Mode training mix (40% Pure / 35% CAD-Aligned / 25% CAD-Rejection)
-    if args.smoke_sample:
+    # 2. Emit the training mix
+    if args.rulebook_version >= 3:
+        if args.non_diagnostic_ratio > 0:
+            train_recs = train_recs + make_non_diagnostic_records(
+                train_recs, args.non_diagnostic_ratio if not args.smoke_sample else 0.34,
+                args.img_cache_dir, "train", seed=args.seed, image_size=args.image_size)
+            val_recs = val_recs + make_non_diagnostic_records(
+                val_recs, max(args.non_diagnostic_ratio, 0.05) if not args.smoke_sample else 0.5,
+                args.img_cache_dir, "val", seed=args.seed + 1, image_size=args.image_size)
+        if args.smoke_sample:
+            rng = random.Random(args.seed)
+            modes = ["pure", "cad_aligned", "cad_reject", "cad_incomplete"]
+            train_samples = [format_vlm_chat_sample_v3(r, mode=modes[i % 4], rng=rng) for i, r in enumerate(train_recs)]
+            val_samples = [format_vlm_chat_sample_v3(r, mode="pure", rng=rng) for r in val_recs]
+            val_samples.append(format_vlm_chat_sample_v3(val_recs[0], mode="cad_reject", rng=rng))
+        else:
+            train_samples = _emit_mode_mix_v3(train_recs, seed=args.seed)
+            val_samples = _emit_mode_mix_v3(val_recs, seed=args.seed + 1)
+    elif args.smoke_sample:
         rng = random.Random(args.seed)
         train_samples = [
             format_vlm_chat_sample(train_recs[0], mode="pure", rng=rng),
@@ -1781,7 +2276,9 @@ def main() -> None:
         mode_counts[s["mode"]] += 1
         if s.get("rejection_subtype"):
             rej_counts[s["rejection_subtype"]] += 1
-        if not s["labels"]:
+        if s.get("non_diagnostic"):
+            class_counts["Non-diagnostic"] += 1
+        elif not s["labels"]:
             class_counts["Normal"] += 1
         else:
             for lbl in s["labels"]:
