@@ -45,6 +45,23 @@ no measurements/priors, verified-only CAD distractors, new CAD-miss mode, non-di
 post-hoc CAD verification of pure-VLM findings, and a report consistency check. v2 adapters remain supported;
 v3 needs a dataset rebuild + retrain.
 
+## CPU stopgap training run (November 30, 2026) — NOT promoted
+
+SmolVLM-500M + v3 rulebook, 1 epoch, 2,707 samples (ChestX-Det/CheXpert/SIIM, 800 each), cloud CPU, ~3.7 h.
+Head-to-head on the same 80 unseen validation studies (`execution/compare_adapters.py`, same scorer for both):
+
+| metric | v1 OpenI (bundled) | v3 CPU run |
+| --- | --- | --- |
+| recall of true findings | 0.026 | **0.545** |
+| precision | 0.667 | 0.656 |
+| F1 | 0.050 | **0.596** |
+| studies with a hallucinated (verified-absent) finding | **1.3%** | 15.0% |
+| 3-section format compliance | 0% | 31% |
+
+Promotion rule (higher F1 AND no more hallucinating studies) -> **not promoted**. The v1 adapter almost never
+reports anything (normal-biased), which is why it rarely hallucinates. The v3 run mostly over-calls pleural
+effusion (11 of 22 hallucinations); pneumothorax was missed by both (20/20). Adapter kept out of git.
+
 ## Next steps
 
 1. Finish the current v2 run, then rebuild the dataset (v3 is now the default) and retrain; compare both
