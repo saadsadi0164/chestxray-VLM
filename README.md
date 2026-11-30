@@ -4,7 +4,7 @@
 
 Local chest X-ray workstation and VLM training framework. A 4-model CAD ensemble detects and
 localizes findings; a fine-tuned **SmolVLM-500M** writes a structured report under a 5-rule
-clinical rulebook and (v2 adapters) independently confirms or rejects each CAD alert.
+clinical rulebook and (v2/v3 adapters) independently confirms or rejects each CAD alert.
 
 > **Disclaimer:** research and educational use only. Not an FDA/CE-cleared medical device.
 
@@ -73,7 +73,7 @@ python -m unittest discover -s tests -v
 
 Accepted inputs: PNG, JPG, TIFF, BMP, WebP, including 12/16-bit grayscale.
 
-## Training a v2 adapter
+## Training a new adapter
 
 The full workflow (dataset build → train on a CUDA GPU → benchmark) is in
 [`directives/train_vlm.md`](directives/train_vlm.md). Short version:
@@ -87,9 +87,21 @@ python execution/train_rulebook_vlm.py \
 python app.py --adapter ./chestxray_smolvlm_lora_v2
 ```
 
-The best epoch is saved to `--output-dir` together with `rulebook_v2.json` and `metrics.json`
-(format compliance, label precision/recall, abnormal sensitivity, normal specificity and
-false-CAD-alert rejection measured on unseen validation studies).
+The best epoch is saved to `--output-dir` together with `rulebook_v2.json` (which records the rulebook
+version; v3 is the default) and `metrics.json` (format compliance, label precision/recall, normal specificity,
+CAD false-alert rejection, missed-finding recovery, non-diagnostic detection and subgroup recall by side,
+source, sex and age, measured on unseen validation studies).
+
+Promote a new adapter only if it beats the current one on the same unseen studies **and** does not
+hallucinate more often:
+
+```bash
+python execution/compare_adapters.py --baseline ./chestxray_smolvlm_lora --candidate ./chestxray_smolvlm_lora_v2 \
+    --val-jsonl ./.tmp/rulebook_dataset/val.jsonl
+```
+
+**Before starting a new study, read [`directives/LESSONS_LEARNED.md`](directives/LESSONS_LEARNED.md):** every
+run so far, the biases each one exposed and how to remove them.
 
 ---
 
@@ -106,6 +118,8 @@ false-CAD-alert rejection measured on unseen validation studies).
 | [`execution/build_rulebook_dataset.py`](execution/build_rulebook_dataset.py) | Prompts, ontology, multi-dataset training-set builder, report parser |
 | [`execution/train_rulebook_vlm.py`](execution/train_rulebook_vlm.py) | LoRA / QLoRA trainer with validation audit |
 | [`execution/benchmark_etiologies.py`](execution/benchmark_etiologies.py) | Holdout benchmark (acceptance gates 1–4) |
+| [`execution/compare_adapters.py`](execution/compare_adapters.py) | Head-to-head adapter comparison (same studies, same scorer) |
+| [`directives/LESSONS_LEARNED.md`](directives/LESSONS_LEARNED.md) | Run history, bias catalogue, next-study checklist |
 | [`directives/`](directives) | Standard operating procedures |
 | [`tests/`](tests) | Unit and regression tests |
 | [`chestxray_smolvlm_lora/`](chestxray_smolvlm_lora) | Bundled v1 (OpenI) adapter |

@@ -7,9 +7,10 @@ are in [`README.md`](README.md); procedures are in [`directives/`](directives).
 
 - **Inference** (`app.py`, `inference.py`, `evaluate_ensemble.py`) runs end to end on CPU, CUDA and MPS.
   The bundled adapter `chestxray_smolvlm_lora/` is the v1 OpenI adapter.
+- **Lessons & bias catalogue:** [`directives/LESSONS_LEARNED.md`](directives/LESSONS_LEARNED.md) — read before any new study.
 - **v2 training** (`execution/build_rulebook_dataset.py` → `execution/train_rulebook_vlm.py`) is
   ready for a CUDA GPU (Kaggle/Colab). A trained v2 adapter is used by passing `--adapter <dir>`.
-- **Tests:** `python -m unittest discover -s tests -v` (55 tests).
+- **Tests:** `python -m unittest discover -s tests -v` (56 tests).
 
 ## Reliability & UX audit (November 30, 2026)
 
@@ -62,10 +63,18 @@ Promotion rule (higher F1 AND no more hallucinating studies) -> **not promoted**
 reports anything (normal-biased), which is why it rarely hallucinates. The v3 run mostly over-calls pleural
 effusion (11 of 22 hallucinations); pneumothorax was missed by both (20/20). Adapter kept out of git.
 
+## Study 3 outcome (recorded December 1, 2026; system on `feat/data-integrity`)
+
+Study 3 (RAD-DINO vision core + two-stage gate) **failed validation**, so the locked test was not run and nothing
+was shipped: macro sensitivity 0.504 / 0.587 two-stage (needed >= 0.67); false alarm 0.163 and normal bias 0.087
+passed. Study 4 is training on Kaggle. Details: `directives/STUDY4_PREREG.md` on that branch; summary and
+lessons in `directives/LESSONS_LEARNED.md`.
+
 ## Next steps
 
-1. Finish the current v2 run, then rebuild the dataset (v3 is now the default) and retrain; compare both
-   adapters' `metrics.json` (especially `pure_label_precision`, `cad_false_alert_rejection`,
-   `cad_missed_finding_recovery`, `non_diagnostic_detection`).
-2. Benchmark it on the holdout set with `execution/benchmark_etiologies.py --test-authenticator-fp`.
-3. If it passes the gates, point the app at it (`python app.py --adapter <dir>`) or replace `chestxray_smolvlm_lora/`.
+1. When Study 4 finishes, its `vision_calib_2s/go_no_go_calibrated.json` decides; add the result to
+   `directives/LESSONS_LEARNED.md` (section 2) either way.
+2. Next SmolVLM run: GPU, 2-3 epochs, per-class positive cap (Effusion over-calling), full-resolution
+   pneumothorax data. Compare with `execution/compare_adapters.py`; promote only on higher F1 **and** no more
+   hallucinating studies.
+3. A promoted adapter is used with `python app.py --adapter <dir>`; `chestxray_smolvlm_lora/` is never deleted.

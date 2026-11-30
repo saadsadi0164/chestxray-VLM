@@ -117,6 +117,9 @@ python execution/train_rulebook_vlm.py \
 4. **Validation Audit Gate:** Post-training evaluation reloads the best checkpoint and checks 5-Rule structure compliance plus exact per-label precision/recall parsed from Sections 2-3.
 
 ## Learnings & Edge Cases
+- **Run history and bias catalogue:** see [`LESSONS_LEARNED.md`](LESSONS_LEARNED.md). Add every run there, pass or fail.
+- **Effusion over-calling (CPU v3 run):** the most frequent training label became the most hallucinated one (11/22). Cap per-class share, not only normals.
+- **Pneumothorax 0/20:** the 256 px SIIM set is too small to show a thin pleural line; use full-resolution data.
 - **Prompts are frozen:** `SYSTEM_RULEBOOK`, `PURE_USER_PROMPT` and `build_cad_prompt` live in `execution/build_rulebook_dataset.py` and are imported by inference. Changing them invalidates trained adapters.
 - **4-bit + `--adapt-vision`:** the connector is trained full-rank (`modules_to_save`), so it must be excluded from NF4 quantization (`llm_int8_skip_modules=["connector", "lm_head"]`); a quantized copy cannot receive gradients.
 - **Audit metric:** never score "finding mentioned" by the first word of a label (e.g. "lung" for *Lung Opacity* matched every report). Use `parse_report_findings`.
