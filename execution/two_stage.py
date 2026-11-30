@@ -97,15 +97,21 @@ def fit_finding_thresholds(studies: Sequence[dict[str, Any]], probs: np.ndarray,
 
 
 def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Report-only: how often a listed finding is really there (in abnormal studies), overall and per finding."""
     listed, tp, n = 0, 0, []
+    per: dict[str, list[int]] = {c: [0, 0] for c in DECIDING_FINDINGS}
     for rec, st in zip(scored, studies):
         if st["gt_is_normal"] or not rec["pred_findings"]:
             continue
         n.append(len(rec["pred_findings"]))
         for c in set(rec["pred_findings"]) & set(DECIDING_FINDINGS):
+            hit = int(c in st["gt_findings"])
             listed += 1
-            tp += int(c in st["gt_findings"])
+            tp += hit
+            per[c][0] += hit
+            per[c][1] += 1
     return {"precision_listed_deciding_findings": (tp / listed) if listed else None,
+            "precision_per_finding": {c: (round(h / k, 4) if k else None) for c, (h, k) in per.items()},
             "mean_findings_listed_per_flagged_abnormal_study": (float(np.mean(n)) if n else None)}
 
 

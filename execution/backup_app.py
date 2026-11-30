@@ -17,13 +17,28 @@ from typing import Any
 from execution.vision_inference import detect_findings, load_thresholds
 
 
+def confidence_tier(probability: float, gate: float | None, finding: float | None) -> str:
+    """
+    How strongly a reported finding is supported:
+      high      - the score reaches the class's own abnormality-gate threshold (strict, set from normal X-rays);
+      moderate  - reported because the study is abnormal and the score reaches the listing threshold only;
+      implied   - reported only as the parent of a reported child (e.g. enlarged cardiomediastinum with cardiomegaly).
+    """
+    if gate is not None and probability >= gate:
+        return "high"
+    if finding is not None and probability >= finding:
+        return "moderate"
+    return "implied"
+
+
 def _status(probabilities: dict[str, float], thresholds: dict[str, Any], cls: str, listed: set[str]) -> list[str]:
     if "rule" in thresholds:
         gate, finding = thresholds["gate"].get(cls), thresholds["finding"].get(cls)
     else:
         gate = finding = thresholds.get(cls)
     fmt = lambda v: "off" if v is None else f"{v:.3f}"  # noqa: E731
-    return [cls, f"{probabilities[cls]:.3f}", fmt(gate), fmt(finding), "REPORTED" if cls in listed else "-"]
+    status = f"REPORTED ({confidence_tier(probabilities[cls], gate, finding)} confidence)" if cls in listed else "-"
+    return [cls, f"{probabilities[cls]:.3f}", fmt(gate), fmt(finding), status]
 
 
 class BackupVisionReporter:

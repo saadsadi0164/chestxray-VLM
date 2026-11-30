@@ -69,6 +69,24 @@ rules below. Select it with `STUDY=4` in `scripts/run_kaggle_backup.sh` (default
    - Not added: VinDr-CXR / VinBigData (its licence is the PhysioNet credentialed agreement; owner decision
      pending), full PadChest (no official Kaggle copy).
 
+## Safeguards against findings that are not there
+- The backup cannot write free text: a report lists only the 14 trained classes, and only when calibrated
+  probabilities cross thresholds (no generative model, no invented wording).
+- Normal X-rays: a study is called abnormal only if a class crosses its strict gate threshold (set from normal
+  reference X-rays); false alarm is limited in validation (test-mix <= 0.18) and on the test (< 0.25).
+- Abnormal X-rays: extra findings are listed only at each class's F1-optimal threshold (precision and recall
+  weighted equally); parent findings (rule 1) are added only when their child is listed.
+- Rules 4-6 add radiologist-read negatives (RSNA and ChestX-Det normals, FISABIO pneumonia-negatives) and rule 5
+  removes contradictory duplicate labels, so the model sees more true "not there" examples.
+- Reported, not deciding: listed-finding precision overall and per finding on validation (cross-fitted), the
+  locked test's per-finding precision tp/(tp+fp) and specificity, and the supplementary false alarm on
+  radiologist-read normal X-rays. The app labels each reported finding's confidence (high = crosses its own gate
+  threshold; moderate = listing threshold only; implied = parent of a reported child).
+- Considered and not adopted: a hard per-finding precision floor. Simulated on Study 2 outputs, a floor of 0.25
+  raised listed-finding precision from 0.48 to 0.56 but cut the 10-finding macro from 0.711 to 0.637 and the
+  estimated pass probability from 0.78 to 0.64 (most of the "false" listings it removed were enlarged
+  cardiomediastinum, whose validation labels under-count it compared with radiologists).
+
 Kaggle inputs: ChestX-Det = `mathurinache/chestxdetdataset` (CC BY-NC-SA 4.0); FISABIO labels = competition
 `siim-covid19-detection`, images = `xhlulu/siim-covid19-resized-to-512px-png`; SIIM = `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (rehosted with SIIM/ACR
 permission; `train-rle.csv` + DICOM); RSNA = competition `rsna-pneumonia-detection-challenge`; RSNA->NIH

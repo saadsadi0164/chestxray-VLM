@@ -147,3 +147,17 @@ class TestRecalibrationRule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFindingConfidence(unittest.TestCase):
+    def test_confidence_tiers_and_precision_report(self):
+        from execution.backup_app import confidence_tier
+        self.assertEqual(confidence_tier(0.9, 0.8, 0.3), "high")
+        self.assertEqual(confidence_tier(0.5, 0.8, 0.3), "moderate")
+        self.assertEqual(confidence_tier(0.1, 0.8, 0.3), "implied")
+        studies = [{"gt_is_normal": False, "gt_findings": ["Edema"]}, {"gt_is_normal": True, "gt_findings": []}]
+        scored = [{"pred_findings": ["Edema", "Pneumonia"]}, {"pred_findings": ["Edema"]}]
+        st = ts._listing_stats(scored, studies)
+        self.assertEqual(st["precision_per_finding"]["Edema"], 1.0)
+        self.assertEqual(st["precision_per_finding"]["Pneumonia"], 0.0)
+        self.assertEqual(st["precision_listed_deciding_findings"], 0.5)
