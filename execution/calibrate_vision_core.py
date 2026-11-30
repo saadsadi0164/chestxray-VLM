@@ -176,7 +176,8 @@ def _extract_record_patient_ids(rec: dict[str, Any], idx: int, split_name: str) 
     return pkey, ids
 
 
-def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[str]) -> dict[str, Any]:
+def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[str],
+                            require_image: bool = True) -> dict[str, Any]:
     pkey, _ = _extract_record_patient_ids(rec, idx, "val_calib")
     src = canonical_source(rec.get("source"))
 
@@ -198,7 +199,7 @@ def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[s
     if not isinstance(raw_img, str) or not raw_img.strip():
         raise CalibrationInputError(f"val_calib row {idx}: missing or empty 'image_path'")
     _ensure_no_forbidden_test_path(raw_img, context="image_path")
-    if not Path(raw_img).is_file():
+    if require_image and not Path(raw_img).is_file():
         raise FileNotFoundError(f"val_calib row {idx}: missing image file {raw_img}")
 
     raw_sid = rec.get("study_id") or rec.get("id")
@@ -226,6 +227,7 @@ def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[s
 def validate_calibration_inputs(
     train_output_dir: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
+    require_images: bool = True,
 ) -> dict[str, Any]:
     """
     Fail-closed validation of trainer outputs before loading any model.
@@ -348,7 +350,7 @@ def validate_calibration_inputs(
             raise CalibrationInputError(
                 f"Patient leakage: val_calib row {idx} patient {sorted(overlap)} appears in val_select"
             )
-        val_calib_studies.append(_normalize_record_study(rec, idx, seen_study_ids))
+        val_calib_studies.append(_normalize_record_study(rec, idx, seen_study_ids, require_images))
 
     norm_ref_count = sum(1 for s in val_calib_studies if s["gt_is_normal"] and s["source"] != "SIIM")
     abn_count = sum(1 for s in val_calib_studies if not s["gt_is_normal"])

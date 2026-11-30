@@ -15,9 +15,13 @@ CALIB2_DIR="${CALIB2_DIR:-${WORK}/vision_calib_2s}"
 # Study selector (default 3 = the running Study 3; 4 = directives/STUDY4_PREREG.md rules 1-3).
 STUDY="${STUDY:-3}"
 case "${STUDY}" in
-  3) U_ONES="Atelectasis,Edema"; PARENT_FLAG=(); REPORT_RULE="two_stage_f1_v1"; DECISION_RULE="directives/STUDY3_AMENDMENT_A.md" ;;
+  3) U_ONES="Atelectasis,Edema"; PARENT_FLAG=(); REPORT_RULE="two_stage_f1_v1"; DECISION_RULE="directives/STUDY3_AMENDMENT_A.md"
+     MAX_CHEXPERT=50000 ;;
   4) U_ONES="Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum"; PARENT_FLAG=(--parent-ecm-from-cardiomegaly)
-     REPORT_RULE="two_stage_f1_parent_v1"; DECISION_RULE="directives/STUDY4_PREREG.md" ;;
+     REPORT_RULE="two_stage_f1_parent_v1"; DECISION_RULE="directives/STUDY4_PREREG.md"
+     # Fixed in STUDY4_PREREG.md from Study 3's data (highest CheXpert patient used: 15810): calibration patients
+     # are never Study 2/3 patients, and the CheXpert stream is long enough to reach them.
+     CHEXPERT_FRESH_AFTER_PATIENT=15810; MAX_CHEXPERT=75000 ;;
   *) echo "ERROR: STUDY must be 3 or 4 (got '${STUDY}')." >&2; exit 2 ;;
 esac
 TEST_DIR="${TEST_DIR:-${WORK}/vision_test}"
@@ -453,7 +457,7 @@ stage_data() {
     --source-val-ratio chexpert-fresh=0.15 \
     --nih-root "${NIH_DIR}" \
     --max-nih 20000 \
-    --max-chexpert 50000 \
+    --max-chexpert "${MAX_CHEXPERT}" \
     --max-padchest 10000 \
     --chexpert-u-ones "${U_ONES}" \
     "${PARENT_FLAG[@]}" \

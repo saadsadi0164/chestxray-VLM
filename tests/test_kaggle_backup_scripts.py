@@ -1029,6 +1029,8 @@ exit 0
             calls = self._read_recorded_calls(call_log)
             b = [c for c in calls if c and c[0] == "execution/build_rulebook_dataset.py"][0]
             self.assertNotIn("--siim-pneumo", b)
+            self.assertEqual(b[b.index("--max-chexpert") + 1], "75000")
+            self.assertEqual(b[b.index("--chexpert-fresh-after-patient") + 1], "15810")
             self.assertEqual(b[b.index("--siim-full-dir") + 1], env["SIIM_FULL_DIR"])
             self.assertTrue(b[b.index("--siim-exclude-manifest") + 1].endswith("test_manifest.jsonl"))
             self.assertEqual(b[b.index("--rsna-dir") + 1], env["RSNA_DIR"])
@@ -1058,6 +1060,8 @@ exit 0
             b3 = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/build_rulebook_dataset.py"][0]
             self.assertNotIn("--parent-ecm-from-cardiomegaly", b3)
             self.assertIn("--siim-pneumo", b3)
+            self.assertEqual(b3[b3.index("--max-chexpert") + 1], "50000")
+            self.assertEqual(b3[b3.index("--chexpert-fresh-after-patient") + 1], "8024")
             self.assertNotIn("--rsna-dir", b3)
             self.assertFalse(any(c and c[0] == "execution/quality_filter.py" for c in self._read_recorded_calls(call_log)))
             self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")

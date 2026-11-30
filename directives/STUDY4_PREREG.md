@@ -104,6 +104,18 @@ The CheXpert calibration/gate slice must be patients never used for validation b
 `CHEXPERT_FRESH_AFTER_PATIENT` is set to the highest CheXpert patient number in Study 3's data log before
 Study 4's data stage, and that value is recorded here (append-only) before the run.
 
+Recorded 2026-12-01 from Study 3's data (before any Study 4 data): the highest CheXpert patient Study 3 used is
+15810, so `CHEXPERT_FRESH_AFTER_PATIENT=15810`, and the CheXpert stream is raised from 50,000 to 75,000 studies
+so that fresh patients exist (`STUDY=4` sets both; the runner hard-codes them).
+
+## Study 3 outcome that Study 4 starts from (2026-12-01)
+Study 3 FAILED validation; the locked test was not run (SHIP_NEITHER). Single-threshold: at t = 2.4 false alarm
+0.163 and normal bias 0.087 met their limits, macro 0.504 did not (>= 0.67). Amendment A two-stage (official
+deciding re-calibration): macro 0.587 at t = 2.4, still FAIL. Replaying Study 4 rules 1-2 on Study 3's saved
+validation probabilities (development data): macro 0.611 (rule 1), 0.638 (rule 2), 0.654 (rules 1+2) at the same
+false alarm / normal bias. Weakest findings at t = 2.4: Pneumonia 0.11, Consolidation 0.40, Atelectasis 0.60,
+Pneumothorax 0.63 - the targets of rules 3-6.
+
 ## Order of stages
 data (STUDY=4) -> train -> calibrate -> recalibrate (rule 1) -> Claude reviews `vision_calib_2s` with the owner
 -> test once, only if `PASS_VALIDATION`. `vision_calib_2s/go_no_go_calibrated.json` decides.

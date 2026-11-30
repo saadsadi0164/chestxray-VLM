@@ -123,6 +123,9 @@ class TestRecalibrationRule(unittest.TestCase):
             calib = root / "vision_calib"
             cvc.run_calibration(d["train_dir"], calib, seed=42, device="cpu", gate_rule="test_aligned_v1",
                                 suppress_min_positives=10)
+            # The Kaggle cleanup stage deletes the image cache; re-calibration must work without it.
+            for line in (Path(d["train_dir"]) / "val_calib.jsonl").read_text().splitlines():
+                Path(json.loads(line)["image_path"]).unlink(missing_ok=True)
             loose = dict(TA_MIN_MACRO10=0.0, TA_MAX_FALSE_ALARM=1.0, TA_MAX_NORMAL_BIAS=1.0,
                          TA_MIN_FINDING_SUPPORT=0, TA_MIN_NORMALS={}, TA_MIN_ABNORMALS={},
                          TEST_NORMAL_MIX={"__any__": 1}, TEST_ABNORMAL_MIX={"__any__": 1})

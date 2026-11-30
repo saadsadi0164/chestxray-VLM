@@ -53,7 +53,9 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
                       t_grid=None, report_rule: str = TWO_STAGE_RULE) -> dict[str, Any]:
     if report_rule not in TWO_STAGE_RULES:
         raise RecalibrationError(f"Unknown report rule {report_rule!r}")
-    validated = validate_calibration_inputs(train_output_dir, out_dir)
+    # Images are not needed (saved probabilities only) and the Kaggle cleanup stage deletes them; the split file
+    # itself is still hash-checked against the trainer's manifest.
+    validated = validate_calibration_inputs(train_output_dir, out_dir, require_images=False)
     calib_p, out_p = Path(calib_dir), Path(out_dir)
     gng0 = _read_json(calib_p / "go_no_go_calibrated.json")
     ckpt_sha = sha256_file(validated["ckpt_path"]).lower()
