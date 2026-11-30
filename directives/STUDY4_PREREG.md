@@ -26,7 +26,26 @@ rules below. Select it with `STUDY=4` in `scripts/run_kaggle_backup.sh` (default
 3. **More U-Ones**: CheXpert "uncertain" counts as positive in training (masked in validation, as in Study 3)
    for Cardiomegaly and Enlarged Cardiomediastinum, in addition to Atelectasis and Edema.
 
-Unchanged: data sources and caps, RAD-DINO backbone and training recipe, two-stage F1 listing, the
+4. **Public radiologist-labelled data** (added 2026-11-30, still before any Study 4 data or training):
+   - **RSNA Pneumonia Detection Challenge** labels (adjudicated by Society of Thoracic Radiology radiologists)
+     applied to their original NIH images (RSNA's published RSNA->NIH mapping; the NIH images are already
+     attached). "Lung Opacity" -> Lung Opacity + Pneumonia; "Normal" -> a radiologist-read normal study;
+     "No Lung Opacity / Not Normal" is not used. Training only (`rsna=0` validation), one image per patient,
+     up to 12,000 (all opacity cases first), NIH test-twin patients excluded; NIH images that now carry RSNA
+     labels are dropped from the NIH source. Source `RSNA` supervises only Lung Opacity and Pneumonia (normals:
+     every class).
+   - **Full SIIM-ACR training set** (train-rle.csv) replaces the 2,400-image SIIM subset, stored at 256 px like
+     the subset already used, Pneumothorax only; the locked test's SIIM ImageIds are excluded by id, and the
+     existing image-twin checks run on everything. RSNA training patients twinned with SIIM validation images
+     are removed like NIH ones.
+   - Not added (and why): full PadChest (1 TB, BIMCV registration; PadChest-GR test patients would need
+     exclusion) and CANDID-PTX (separate agreement) - possible later; Ark+/MedImageInsight/xrv weights (may have
+     seen locked-test images with labels); CheXthought (owner decision).
+   - Licences: RSNA allows research and commercial use with attribution; SIIM per its Kaggle competition rules.
+   - Known limitation: SIIM images of the same NIH patient have different ImageIds, so SIIM train/validation is
+     split by image, as in Studies 2-3.
+
+Unchanged: data sources and caps (except rule 4), RAD-DINO backbone and training recipe, two-stage F1 listing, the
 `test_aligned_v1` gate and its limits, deciding findings, data minimums, the 175-study deciding set and the four
 test targets (normal bias < 0.15, macro sensitivity >= 0.60 over findings with >= 5 cases, false alarm < 0.25,
 compliance >= 0.95). Pass all four -> SHIP_BACKUP, else SHIP_NEITHER.
@@ -54,4 +73,6 @@ Rule 3 changes training only and cannot be replayed; it moves label rates toward
 49%). Monte Carlo of the locked test (175 studies, test sampling noise plus logit-SD 0.4 transfer uncertainty,
 Study 2 false-alarm rates): pass probability 0.37 (Study 2 two-stage, weak findings 15% worse on the test),
 0.58 with rules 1-2 (range 0.44-0.68 for 30% worse to no shift). False alarm (< 0.25 with probability ~0.76)
-is now the main risk. These are estimates, not results.
+is now the main risk. These are estimates, not results. Rule 4 changes training data only and is not in these numbers: it targets
+Pneumothorax (about 4x the SIIM examples), Lung Opacity, Consolidation and Pneumonia (about 6,000
+radiologist-read opacity cases) and false alarms (about 6,000 radiologist-read normals).

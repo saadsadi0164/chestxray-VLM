@@ -1574,6 +1574,223 @@ def load_nih_cxr14_local(
     return records
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Study 4 public radiologist-labelled data (STUDY4_PREREG.md, "Data additions").
+# ---------------------------------------------------------------------------------------------------------
+_NIH_IMAGE_RE = re.compile(r"^\d{8}_\d{3}\.png$")
+
+
+def _read_rsna_mapping(mapping_json: str | Path, rsna_ids: set[str]) -> dict[str, str]:
+    """
+    RSNA patientId -> original NIH image name, from RSNA's published mapping file (a JSON list of objects).
+    Field names are not assumed: in each object, the value that is a known RSNA id and the value that looks like
+    an NIH image name ("00000003_000.png") are paired.
+    """
+    data = json.loads(Path(mapping_json).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), [])
+    out: dict[str, str] = {}
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        vals = [str(v).strip() for v in item.values() if isinstance(v, (str, int))]
+        rid = next((v for v in vals if v in rsna_ids), None)
+        nih = next((Path(v).name for v in vals if _NIH_IMAGE_RE.match(Path(v).name)), None)
+        if rid and nih:
+            out[rid] = nih
+    return out
+
+
+def load_rsna_pneumonia_nih(
+    rsna_dir: str | Path,
+    mapping_json: str | Path,
+    nih_root: str | Path,
+    max_samples: int = 12000,
+    img_cache_dir: str = "./.tmp/training_images",
+    image_size: int = 512,
+    vision_cache: bool = False,
+    seed: int = 42,
+    exclude_patient_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    RSNA Pneumonia Detection Challenge labels (radiologist-adjudicated, Society of Thoracic Radiology) applied to
+    their original NIH ChestX-ray14 images (already attached for the NIH source), so no new images are needed.
+      - class "Lung Opacity" (Target 1) -> Lung Opacity + Pneumonia (only these two classes are annotated)
+      - class "Normal"                 -> a normal study (radiologist-read: no abnormality)
+      - "No Lung Opacity / Not Normal" -> not used (abnormal, but which finding is unknown)
+    Patients are NIH patients (`nih_<Patient ID>`), so NIH test-twin exclusions apply. All positives are kept,
+    normals fill up to `max_samples`; at most one image per patient.
+    """
+    import random as _random
+
+    from PIL import Image
+
+    rsna_p = Path(rsna_dir)
+    lab_csv = next(iter(sorted(rsna_p.rglob("stage_2_train_labels.csv"))), None)
+    cls_csv = next(iter(sorted(rsna_p.rglob("stage_2_detailed_class_info.csv"))), None)
+    if lab_csv is None or cls_csv is None:
+        raise FileNotFoundError(f"RSNA: stage_2_train_labels.csv / stage_2_detailed_class_info.csv not under {rsna_p}")
+    with open(cls_csv, newline="", encoding="utf-8") as fh:
+        cls = {r["patientId"]: r["class"] for r in csv.DictReader(fh)}
+    mapping = _read_rsna_mapping(mapping_json, set(cls))
+    if len(mapping) < 0.95 * len(cls):
+        raise ValueError(f"RSNA mapping covers only {len(mapping)}/{len(cls)} images; refusing to guess the rest")
+    rel = find_nih_release(nih_root)
+    with open(rel["csv"], newline="", encoding="utf-8") as fh:
+        nih_pid = {r["Image Index"]: str(r["Patient ID"]).strip() for r in csv.DictReader(fh)}
+    excluded = exclude_patient_ids or set()
+    pos, neg, n_excl = [], [], 0
+    for rid, c in sorted(cls.items()):
+        name = mapping.get(rid)
+        if name is None or name not in rel["images"] or name not in nih_pid:
+            continue
+        pid = f"nih_{nih_pid[name]}"
+        if pid in excluded:
+            n_excl += 1
+            continue
+        if c == "Lung Opacity":
+            pos.append((rid, name, pid))
+        elif c == "Normal":
+            neg.append((rid, name, pid))
+    rng = _random.Random(seed)
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    picked, seen = [], set()
+    for item in pos + neg:
+        if len(picked) >= max_samples:
+            break
+        if item[2] in seen:
+            continue
+        seen.add(item[2])
+        picked.append(item)
+    out_img_dir = Path(img_cache_dir) / "rsna_nih"
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    pos_ids = {p[0] for p in pos}
+    for i, (rid, name, pid) in enumerate(picked):
+        with Image.open(rel["images"][name]) as im:
+            im.load()
+            if im.mode not in ("L", "I", "I;16"):
+                im = im.convert("L")
+            img_file = _save_resized_image(im, out_img_dir / f"rsna_{Path(name).stem}.jpg", image_size,
+                                           vision_cache=vision_cache)
+        findings = ([{"label": c, "zone": PATHOLOGY_ONTOLOGY[c]["default_zone"]} for c in ("Lung Opacity", "Pneumonia")]
+                    if rid in pos_ids else [])
+        records.append({"source": "RSNA-Pneumonia", "patient_id": pid, "group_id": pid, "image_path": img_file,
+                        "findings": findings, "nih_image": name})
+        if (i + 1) % 2000 == 0:
+            print(f"  [RSNA-Pneumonia] {i + 1} cached...", flush=True)
+    print(f"[Loader] RSNA-Pneumonia: {len(cls)} labelled, {len(mapping)} mapped to NIH, {n_excl} excluded (test twins); "
+          f"loaded {len(records)} ({sum(1 for r in records if r['findings'])} opacity, "
+          f"{sum(1 for r in records if not r['findings'])} normal)", flush=True)
+    return records
+
+
+def siim_rle_to_mask(rle: str, width: int = 1024, height: int = 1024) -> Any:
+    """SIIM-ACR relative run-length encoding (column-major) -> boolean mask; '-1' or '' -> empty mask."""
+    import numpy as np
+
+    mask = np.zeros(width * height, dtype=bool)
+    vals = [int(x) for x in str(rle).split()] if str(rle).strip() not in ("", "-1") else []
+    pos = 0
+    for start, length in zip(vals[0::2], vals[1::2]):
+        pos += start
+        mask[pos:pos + length] = True
+        pos += length
+    return mask.reshape(width, height).T
+
+
+def load_siim_full_local(
+    root: str | Path,
+    max_samples: int = 12000,
+    img_cache_dir: str = "./.tmp/training_images",
+    image_size: int = 512,
+    vision_cache: bool = False,
+    source_size: int = 256,
+    exclude_image_ids: set[str] | None = None,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """
+    Full SIIM-ACR Pneumothorax training set (train-rle.csv + DICOM or PNG images named by ImageId), stored at
+    `source_size` px first (256 = the format of the SIIM images already used, nwirandx/siim-pneumothorax-256-2400)
+    and then cached like every other source. Labels: Pneumothorax only (as for the existing SIIM source).
+    `exclude_image_ids` (SIIM ImageIds of the locked test) are removed before anything is read.
+    """
+    import random as _random
+
+    import numpy as np
+    from PIL import Image
+
+    root_p = Path(root)
+    rle_csv = next(iter(sorted(p for p in root_p.rglob("*.csv") if "rle" in p.name.lower())), None)
+    if rle_csv is None:
+        raise FileNotFoundError(f"SIIM: no *rle*.csv under {root_p}")
+    rles: dict[str, list[str]] = defaultdict(list)
+    with open(rle_csv, newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh, skipinitialspace=True):
+            keys = {k.strip(): v for k, v in r.items()}
+            rles[str(keys["ImageId"]).strip()].append(str(keys.get("EncodedPixels", "-1")).strip())
+    files = {p.stem: p for p in root_p.rglob("*") if p.suffix.lower() in (".dcm", ".png")}
+    excluded = exclude_image_ids or set()
+    ids = sorted(i for i in rles if i in files and i not in excluded)
+    n_excl = sum(1 for i in rles if i in excluded)
+    _random.Random(seed).shuffle(ids)
+    ids = ids[:max_samples]
+    out_img_dir = Path(img_cache_dir) / "siim_full"
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    for i, iid in enumerate(ids):
+        p = files[iid]
+        if p.suffix.lower() == ".dcm":
+            import pydicom
+
+            ds = pydicom.dcmread(str(p))
+            arr = ds.pixel_array.astype(np.float32)
+            if str(getattr(ds, "PhotometricInterpretation", "")).upper() == "MONOCHROME1":
+                arr = arr.max() - arr
+            arr = (255 * (arr - arr.min()) / max(1e-6, float(arr.max() - arr.min()))).astype(np.uint8)
+            im = Image.fromarray(arr)
+        else:
+            with Image.open(p) as src:
+                im = src.convert("L")
+        w, h = im.size
+        im = im.resize((source_size, source_size), Image.BILINEAR)
+        img_file = _save_resized_image(im, out_img_dir / f"siim_full_{iid}.jpg", image_size, vision_cache=vision_cache)
+        mask = np.zeros((h, w), dtype=bool)
+        for code in rles[iid]:
+            if code not in ("", "-1"):
+                mask |= siim_rle_to_mask(code, w, h)
+        findings: list[dict[str, Any]] = []
+        if mask.any():
+            boxes = _extract_mask_boxes(mask, min_pixels=8)
+            zones = [bbox_to_anatomical_zone(b, "Pneumothorax", img_w=w, img_h=h) for b in boxes]
+            for z in _merge_component_zones(zones, "Pneumothorax") or [PATHOLOGY_ONTOLOGY["Pneumothorax"]["default_zone"]]:
+                findings.append({"label": "Pneumothorax", "zone": z})
+        rec = {"source": "SIIM-Pneumothorax-full", "patient_id": f"siim_{iid}", "group_id": f"siim_{iid}",
+               "image_path": img_file, "findings": findings}
+        if not findings:
+            rec["siim_negative"] = True
+        records.append(rec)
+        if (i + 1) % 2000 == 0:
+            print(f"  [SIIM-full] {i + 1} cached...", flush=True)
+    print(f"[Loader] SIIM-full: {len(rles)} labelled, {n_excl} locked-test images excluded; loaded {len(records)} "
+          f"({sum(1 for r in records if r['findings'])} pneumothorax)", flush=True)
+    return records
+
+
+def load_locked_siim_ids(manifest: str | Path | None) -> set[str]:
+    """SIIM ImageIds of the locked test (patient_id `siim_<ImageId>`), to exclude from SIIM training data."""
+    if not manifest:
+        return set()
+    out = set()
+    for line in Path(manifest).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            pid = str(json.loads(line).get("patient_id", ""))
+            if pid.startswith("siim_"):
+                out.add(pid[len("siim_"):])
+    return out
+
+
 def load_vindr_csv(csv_path: str, image_dir: str, max_samples: int | None = None) -> list[dict[str, Any]]:
     """Loads VinDr-CXR train.csv annotations (aggregated by image_id with bounding boxes)."""
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1737,7 +1954,7 @@ def assert_zero_patient_leakage(
 
 def _source_family(source: Any) -> str:
     s = str(source or "").lower()
-    for key in ("padchest", "chexpert", "siim", "nih", "chestx-det", "chestx_det", "vindr"):
+    for key in ("padchest", "chexpert", "siim", "rsna", "nih", "chestx-det", "chestx_det", "vindr"):
         if key in s:
             return key.replace("_", "-")
     return "other"
@@ -2375,6 +2592,13 @@ def main() -> None:
     parser.add_argument("--nih-root", default=None,
                         help="Study 2: root of a local NIH ChestX-ray14 release (Data_Entry_2017*.csv, train_val_list*.txt, PNGs).")
     parser.add_argument("--max-nih", type=int, default=20000, help="Study 2: max NIH ChestX-ray14 studies.")
+    parser.add_argument("--rsna-dir", default=None, help="Study 4: RSNA Pneumonia Detection Challenge folder (labels CSVs).")
+    parser.add_argument("--rsna-mapping-json", default=None, help="Study 4: RSNA -> NIH image mapping JSON (RSNA website).")
+    parser.add_argument("--max-rsna", type=int, default=12000)
+    parser.add_argument("--siim-full-dir", default=None, help="Study 4: full SIIM-ACR training set (train-rle.csv + images).")
+    parser.add_argument("--max-siim-full", type=int, default=12000)
+    parser.add_argument("--siim-exclude-manifest", default=None,
+                        help="Study 4: locked test manifest; its SIIM ImageIds are never used for training.")
     parser.add_argument("--source-val-ratio", action="append", default=[],
                         help="Study 2: per-source validation ratio, e.g. padchest=0.25 (repeatable).")
     parser.add_argument("--chexpert-u-ones", default="",
@@ -2473,6 +2697,25 @@ def main() -> None:
                 seed=args.seed,
                 exclude_patient_ids=load_excluded_patient_ids(args.exclude_patients_json),
             ))
+        if args.rsna_dir:
+            if not (args.rsna_mapping_json and args.nih_root):
+                raise SystemExit("--rsna-dir needs --rsna-mapping-json and --nih-root")
+            rsna = load_rsna_pneumonia_nih(
+                args.rsna_dir, args.rsna_mapping_json, args.nih_root, max_samples=args.max_rsna,
+                img_cache_dir=args.img_cache_dir, image_size=args.image_size, vision_cache=args.vision_cache,
+                seed=args.seed, exclude_patient_ids=load_excluded_patient_ids(args.exclude_patients_json))
+            rsna_names = {Path(r["nih_image"]).stem for r in rsna}
+            n0 = len(records)
+            records = [r for r in records if not (str(r.get("source")) == "NIH-CXR14"
+                                                  and Path(str(r["image_path"])).stem[len("nih_"):] in rsna_names)]
+            print(f"[RSNA] dropped {n0 - len(records)} NIH records whose image now carries RSNA radiologist labels",
+                  flush=True)
+            records.extend(rsna)
+        if args.siim_full_dir:
+            records.extend(load_siim_full_local(
+                args.siim_full_dir, max_samples=args.max_siim_full, img_cache_dir=args.img_cache_dir,
+                image_size=args.image_size, vision_cache=args.vision_cache,
+                exclude_image_ids=load_locked_siim_ids(args.siim_exclude_manifest), seed=args.seed))
         if args.vindr_csv and args.vindr_images:
             records.extend(load_vindr_csv(args.vindr_csv, args.vindr_images, max_samples=args.max_per_source))
         if args.custom_jsonl:

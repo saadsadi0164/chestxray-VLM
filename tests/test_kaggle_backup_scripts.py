@@ -1015,9 +1015,26 @@ exit 0
             _create_fake_locked_dir(root / "locked_input")
             env = self._base_env(root, fake_py)
             env["STUDY"] = "4"
+            res = self._run_stage("data", env)  # Study 4 inputs missing -> refused before any build
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("RSNA_DIR RSNA_MAPPING_JSON SIIM_FULL_DIR", res.stdout + res.stderr)
+            for k in ("RSNA_DIR", "SIIM_FULL_DIR"):
+                (root / k).mkdir()
+                env[k] = str(root / k)
+            (root / "map.json").write_text("[]")
+            env["RSNA_MAPPING_JSON"] = str(root / "map.json")
             res = self._run_stage("data", env)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-            b = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/build_rulebook_dataset.py"][0]
+            calls = self._read_recorded_calls(call_log)
+            b = [c for c in calls if c and c[0] == "execution/build_rulebook_dataset.py"][0]
+            self.assertNotIn("--siim-pneumo", b)
+            self.assertEqual(b[b.index("--siim-full-dir") + 1], env["SIIM_FULL_DIR"])
+            self.assertTrue(b[b.index("--siim-exclude-manifest") + 1].endswith("test_manifest.jsonl"))
+            self.assertEqual(b[b.index("--rsna-dir") + 1], env["RSNA_DIR"])
+            self.assertEqual(b[b.index("--rsna-mapping-json") + 1], env["RSNA_MAPPING_JSON"])
+            self.assertIn("rsna=0", [b[i + 1] for i, x in enumerate(b) if x == "--source-val-ratio"])
+            tw = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"][0]
+            self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA"])
             self.assertEqual(b[b.index("--chexpert-u-ones") + 1],
                              "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum")
             self.assertEqual(b.count("--parent-ecm-from-cardiomegaly"), 1)
@@ -1033,6 +1050,8 @@ exit 0
             self.assertEqual(self._run_stage("data", env3).returncode, 0)
             b3 = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/build_rulebook_dataset.py"][0]
             self.assertNotIn("--parent-ecm-from-cardiomegaly", b3)
+            self.assertIn("--siim-pneumo", b3)
+            self.assertNotIn("--rsna-dir", b3)
             self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")
             env["STUDY"] = "5"
             bad = self._run_stage("check", env)

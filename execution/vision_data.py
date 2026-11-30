@@ -37,7 +37,7 @@ from execution.vision_core import (
 LOGGER = logging.getLogger(__name__)
 
 VAL_SPLIT_SALT = "vision-val-v1:"
-ALLOWED_CANONICAL_SOURCES = ("ChestX-Det", "CheXpert", "PadChest-GR", "SIIM", "NIH-CXR14")
+ALLOWED_CANONICAL_SOURCES = ("ChestX-Det", "CheXpert", "PadChest-GR", "SIIM", "NIH-CXR14", "RSNA")
 ALLOWED_IMAGE_MODES = frozenset({"L", "I", "I;16", "RGB", "RGBA"})
 # RGBA is accepted only when the alpha channel is fully opaque: preprocessing ignores alpha, so an
 # opaque RGBA image gives exactly the same model input as its RGB version. Any transparency fails.
@@ -59,7 +59,8 @@ IMPLIED_NORMAL_NEGATIVES = True
 _IMPLIED_NEGATIVE_EXCLUDED = frozenset({"Normal", "Support Devices"})
 # Only sources whose "normal" means no pathology at all. NIH "No Finding" only means none of its 14 labels,
 # and SIIM negatives only mean "no pneumothorax", so neither implies anything beyond its annotated classes.
-_IMPLIED_NEGATIVE_SOURCES = frozenset({"CheXpert", "PadChest-GR"})
+# RSNA (Study 4): "Normal" is a radiologist-read normal radiograph.
+_IMPLIED_NEGATIVE_SOURCES = frozenset({"CheXpert", "PadChest-GR", "RSNA"})
 
 
 def vision_aux_mask(rec: dict[str, Any]) -> torch.Tensor:
@@ -146,8 +147,10 @@ def canonical_source(source: Any) -> str:
         return "SIIM"
     if s == "nih-cxr14" or s.startswith("nih-cxr14-") or s.startswith("nih_cxr14"):
         return "NIH-CXR14"
+    if s == "rsna" or s.startswith("rsna-") or s.startswith("rsna_"):
+        return "RSNA"
     raise ValueError(
-        f"Unsupported source {source!r}; expected ChestX-Det, CheXpert, PadChest-GR, SIIM, or NIH-CXR14"
+        f"Unsupported source {source!r}; expected ChestX-Det, CheXpert, PadChest-GR, SIIM, NIH-CXR14 or RSNA"
     )
 
 
@@ -305,10 +308,10 @@ def _validate_record_metadata(
             if not isinstance(ulbl, str) or ulbl not in AUX_CLASS_TO_IDX or ulbl == "Normal":
                 raise ValueError(f"{split_name} row {idx}: invalid 'unannotated_labels' entry {ulbl!r}")
 
-    if src_canon == "NIH-CXR14":
+    if src_canon in ("NIH-CXR14", "RSNA"):
         pid = str(rec.get("patient_id") or "")
         if not _NIH_PATIENT_RE.match(pid):
-            raise ValueError(f"{split_name} row {idx}: NIH-CXR14 row without a real NIH Patient ID ({pid!r})")
+            raise ValueError(f"{split_name} row {idx}: {src_canon} row without a real NIH Patient ID ({pid!r})")
 
     if src_canon == "ChestX-Det":
         guarded = CHESTXDET_FALLBACK_REQUIRED_UNANNOTATED.issubset(set(unannotated or []))

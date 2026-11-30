@@ -365,6 +365,21 @@ stage_data() {
   check_free_disk_gb "${MIN_FREE_GB_DATA}"
   resolve_nih_dir
   echo "NIH ChestX-ray14 release: ${NIH_DIR}"
+  # Study 4 data additions (STUDY4_PREREG.md): RSNA radiologist labels on NIH images + full SIIM training set.
+  local -a SIIM_FLAGS=(--siim-pneumo)
+  local -a S4_FLAGS=()
+  if [[ "${STUDY}" == "4" ]]; then
+    local missing=""
+    [[ -d "${RSNA_DIR:-}" ]] || missing+=" RSNA_DIR"
+    [[ -f "${RSNA_MAPPING_JSON:-}" ]] || missing+=" RSNA_MAPPING_JSON"
+    [[ -d "${SIIM_FULL_DIR:-}" ]] || missing+=" SIIM_FULL_DIR"
+    if [[ -n "${missing}" ]]; then
+      echo "ERROR: STUDY=4 needs these inputs (see KAGGLE_BACKUP_RUNBOOK.md):${missing}" >&2
+      return 1
+    fi
+    SIIM_FLAGS=(--siim-full-dir "${SIIM_FULL_DIR}" --siim-exclude-manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl")
+    S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0)
+  fi
 
   # Study 2: NIH patients with a (near-)twin of any locked-test image are excluded up front (whole patient).
   # The result is derived and deterministic, so a leftover from an interrupted attempt is recomputed.
@@ -412,7 +427,8 @@ stage_data() {
   run_with_timeout "${build_limit}" "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
     --padchest-gr \
     --chexpert-hf \
-    --siim-pneumo \
+    "${SIIM_FLAGS[@]}" \
+    "${S4_FLAGS[@]}" \
     --max-per-source 3500 \
     --exclude-patients-json "${excl_dir}/train_exclusion_patient_ids.json" \
     --format-version v3 \
@@ -506,7 +522,9 @@ if exact > 0 or near > 0:
 
   # Study 2: SIIM validation images are NIH radiographs without NIH patient IDs; NIH training patients with a
   # twin of one are removed from training (validation is never changed).
-  "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM --train-source NIH-CXR14
+  local -a twin_train=(--train-source NIH-CXR14)
+  [[ "${STUDY}" == "4" ]] && twin_train+=(--train-source RSNA)
+  "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM "${twin_train[@]}"
   if [[ ! -s "${DATA_DIR}/val_twin_removed.json" ]]; then
     echo "ERROR: the validation-twin check did not write ${DATA_DIR}/val_twin_removed.json" >&2
     return 1

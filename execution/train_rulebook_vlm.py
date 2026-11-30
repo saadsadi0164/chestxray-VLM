@@ -65,6 +65,8 @@ SOURCE_ANNOTATED_CLASSES: dict[str, set[str]] = {
     },
     "padchest": set(AUX_CLASSES),
     "siim": {"Pneumothorax"},
+    # RSNA Pneumonia (Study 4): radiologist opacity-suspicious-for-pneumonia labels on NIH images.
+    "rsna": {"Lung Opacity", "Pneumonia", "Normal"},
     # NIH ChestX-ray14 (Study 2): its 14 text-mined labels except Infiltration (never supervised from NIH).
     "nih": {
         "Atelectasis", "Cardiomegaly", "Effusion", "Mass", "Nodule", "Pneumonia", "Pneumothorax",
@@ -84,6 +86,8 @@ def _source_to_aux_mask(source: str | None) -> torch.Tensor:
         allowed = SOURCE_ANNOTATED_CLASSES["chexpert"]
     elif "padchest" in src:
         allowed = SOURCE_ANNOTATED_CLASSES["padchest"]
+    elif "rsna" in src:
+        allowed = SOURCE_ANNOTATED_CLASSES["rsna"]
     elif "nih" in src:
         allowed = SOURCE_ANNOTATED_CLASSES["nih"]
     else:

@@ -45,7 +45,7 @@ def _hash_paths(paths: list[str], workers: int) -> dict[str, tuple[int | None, s
 def remove_val_twins(
     data_dir: str | Path,
     val_sources: tuple[str, ...] = ("SIIM",),
-    train_source: str = "NIH-CXR14",
+    train_source: str | tuple[str, ...] = "NIH-CXR14",
     phash_threshold: int = 6,
     workers: int | None = None,
 ) -> dict[str, Any]:
@@ -59,15 +59,17 @@ def remove_val_twins(
             raise FileNotFoundError(f"Missing {p}")
     train, val = _read_jsonl(train_p), _read_jsonl(val_p)
     vs = {canonical_source(s) for s in val_sources}
-    ts = canonical_source(train_source)
+    srcs = (train_source,) if isinstance(train_source, str) else tuple(train_source)
+    ts_set = {canonical_source(s) for s in srcs}
+    ts = canonical_source(srcs[0]) if len(srcs) == 1 else sorted(ts_set)
     val_imgs = sorted({str(r["image_path"]) for r in val if canonical_source(r.get("source")) in vs})
-    tr_imgs = sorted({str(r["image_path"]) for r in train if canonical_source(r.get("source")) == ts})
+    tr_imgs = sorted({str(r["image_path"]) for r in train if canonical_source(r.get("source")) in ts_set})
     workers = max(1, int(workers or os.cpu_count() or 1))
     vh = _hash_paths(val_imgs, workers)
     th = _hash_paths(tr_imgs, workers)
     unreadable = sorted(p for p, (ph, _) in {**vh, **th}.items() if ph is None)
     vref = [(p, ph, ex) for p, (ph, ex) in vh.items() if ph is not None]
-    img_to_pid = {str(r["image_path"]): str(r["patient_id"]) for r in train if canonical_source(r.get("source")) == ts}
+    img_to_pid = {str(r["image_path"]): str(r["patient_id"]) for r in train if canonical_source(r.get("source")) in ts_set}
     matches: list[dict[str, Any]] = []
     for tp, (ph, ex) in th.items():
         if ph is None:
@@ -79,7 +81,7 @@ def remove_val_twins(
                                 "exact": ex == vex})
     drop = sorted({m["train_patient"] for m in matches})
     drop_set = set(drop)
-    keep = [r for r in train if not (canonical_source(r.get("source")) == ts and str(r["patient_id"]) in drop_set)]
+    keep = [r for r in train if not (canonical_source(r.get("source")) in ts_set and str(r["patient_id"]) in drop_set)]
     backup_p.write_text(train_p.read_text(encoding="utf-8"), encoding="utf-8")
     tmp = data_p / ".train.jsonl.valtwin_tmp"
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in keep), encoding="utf-8")
@@ -98,11 +100,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Remove NIH training patients that twin NIH-derived validation images.")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--val-source", action="append", default=[], help="Validation source(s) to protect (default SIIM)")
-    ap.add_argument("--train-source", default="NIH-CXR14")
+    ap.add_argument("--train-source", action="append", default=[],
+                    help="Training source(s) whose twin patients are removed (default NIH-CXR14; repeatable)")
     ap.add_argument("--phash-threshold", type=int, default=6)
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args(argv)
-    rep = remove_val_twins(args.data_dir, tuple(args.val_source) or ("SIIM",), args.train_source,
+    train_sources = tuple(args.train_source) or ("NIH-CXR14",)
+    rep = remove_val_twins(args.data_dir, tuple(args.val_source) or ("SIIM",),
+                           train_sources[0] if len(train_sources) == 1 else train_sources,
                            args.phash_threshold, args.workers)
     print(f"[Val twins] {rep['val_images_hashed']} {'/'.join(rep['val_sources'])} validation images vs "
           f"{rep['train_images_hashed']} {rep['train_source']} training images: {len(rep['matches'])} match(es); "
