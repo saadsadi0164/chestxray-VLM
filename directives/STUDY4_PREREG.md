@@ -53,7 +53,24 @@ rules below. Select it with `STUDY=4` in `scripts/run_kaggle_backup.sh` (default
    stage fails if more than 10% of images are dropped. Checked on the 300 locked-test images (no labels used):
    0 flagged.
 
-Kaggle inputs: SIIM = `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (rehosted with SIIM/ACR
+6. **More radiologist-labelled sources + supplementary pneumonia check** (added 2026-11-30, before any Study 4
+   data or training), training only (validation ratio 0), twin-checked like NIH:
+   - **ChestX-Det official train split** (Deepwise JSON, 3,025 NIH radiographs, certified radiologists; 1,349
+     consolidation, 249 atelectasis, 223 cardiomegaly, 1,185 effusion, 154 pneumothorax, 547 normal). Image
+     labels from `syms`; the test split (part of the locked test) is never read. (Amendment 01 dropped the
+     Hugging Face copy because its masks were misaligned; masks are not used here.)
+   - **SIIM-FISABIO-RSNA COVID-19** study labels (radiologists): "Typical Appearance" -> Pneumonia + Lung Opacity;
+     "Negative for Pneumonia" -> Pneumonia negative only; indeterminate/atypical unused; one image per study.
+   - **Supplementary pneumonia check** (report-only, never decides): a fixed 10% of RSNA and FISABIO patients
+     (hash of patient id, seed 42) is held out of training together with every other record of those patients;
+     after the locked test, `execution/supplementary_eval.py` reports pneumonia and lung-opacity sensitivity,
+     pneumonia on pneumonia-negative studies and false alarm on radiologist-read normals, with 95% intervals
+     (about 1,000+ studies vs 5 locked-test pneumonia cases). The locked test and its targets do not change.
+   - Not added: VinDr-CXR / VinBigData (its licence is the PhysioNet credentialed agreement; owner decision
+     pending), full PadChest (no official Kaggle copy).
+
+Kaggle inputs: ChestX-Det = `mathurinache/chestxdetdataset` (CC BY-NC-SA 4.0); FISABIO labels = competition
+`siim-covid19-detection`, images = `xhlulu/siim-covid19-resized-to-512px-png`; SIIM = `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (rehosted with SIIM/ACR
 permission; `train-rle.csv` + DICOM); RSNA = competition `rsna-pneumonia-detection-challenge`; RSNA->NIH
 mapping JSON from RSNA's challenge page (not on Kaggle); NIH = `nih-chest-xrays/data` (already used).
 

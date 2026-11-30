@@ -1017,8 +1017,9 @@ exit 0
             env["STUDY"] = "4"
             res = self._run_stage("data", env)  # Study 4 inputs missing -> refused before any build
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("RSNA_DIR RSNA_MAPPING_JSON SIIM_FULL_DIR", res.stdout + res.stderr)
-            for k in ("RSNA_DIR", "SIIM_FULL_DIR"):
+            self.assertIn("RSNA_DIR RSNA_MAPPING_JSON SIIM_FULL_DIR CHESTXDET_DIR FISABIO_LABELS_DIR FISABIO_IMAGES_DIR",
+                          res.stdout + res.stderr)
+            for k in ("RSNA_DIR", "SIIM_FULL_DIR", "CHESTXDET_DIR", "FISABIO_LABELS_DIR", "FISABIO_IMAGES_DIR"):
                 (root / k).mkdir()
                 env[k] = str(root / k)
             (root / "map.json").write_text("[]")
@@ -1032,9 +1033,14 @@ exit 0
             self.assertTrue(b[b.index("--siim-exclude-manifest") + 1].endswith("test_manifest.jsonl"))
             self.assertEqual(b[b.index("--rsna-dir") + 1], env["RSNA_DIR"])
             self.assertEqual(b[b.index("--rsna-mapping-json") + 1], env["RSNA_MAPPING_JSON"])
-            self.assertIn("rsna=0", [b[i + 1] for i, x in enumerate(b) if x == "--source-val-ratio"])
+            self.assertTrue({"rsna=0", "chestx-det=0", "fisabio=0"} <=
+                            {b[i + 1] for i, x in enumerate(b) if x == "--source-val-ratio"})
+            self.assertEqual(b[b.index("--chestx-det-official-dir") + 1], env["CHESTXDET_DIR"])
+            self.assertEqual(b[b.index("--fisabio-labels-dir") + 1], env["FISABIO_LABELS_DIR"])
+            self.assertEqual(b[b.index("--fisabio-images-dir") + 1], env["FISABIO_IMAGES_DIR"])
+            self.assertTrue(b[b.index("--supplementary-out") + 1].endswith("supplementary_pneumonia.jsonl"))
             tw = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"][0]
-            self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA"])
+            self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA", "ChestX-Det"])
             self.assertEqual(len([c for c in calls if c and c[0] == "execution/quality_filter.py"]), 1)
             self.assertEqual(b[b.index("--chexpert-u-ones") + 1],
                              "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum")

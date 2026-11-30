@@ -281,6 +281,11 @@ data log). Study 4 also needs three inputs (the data stage refuses without them)
   page, uploaded as a private Kaggle dataset.
 - `SIIM_FULL_DIR`: attach the Kaggle dataset `jesperdramsch/siim-acr-pneumothorax-segmentation-data`
   (`train-rle.csv` + DICOM images) and point to its folder.
+- `CHESTXDET_DIR`: attach `mathurinache/chestxdetdataset` (needs `ChestX_Det_train.json` + train images).
+- `FISABIO_LABELS_DIR`: attach the competition "SIIM-FISABIO-RSNA COVID-19 Detection" (accept its rules); the
+  folder with `train_study_level.csv` and `train_image_level.csv`.
+- `FISABIO_IMAGES_DIR`: attach `xhlulu/siim-covid19-resized-to-512px-png` (images named by image id).
+After the locked test, `vision_test/supplementary_pneumonia.json` holds the report-only pneumonia check.
 The data stage then runs the quality filter (`quality_filter.json` in the dataset folder lists what was dropped). `STUDY=4` adds rule 2 and the extra U-Ones at the data stage and rule 1 (`two_stage_f1_parent_v1`)
 at `recalibrate`; `test` then uses `STUDY4_PREREG.md` as the decision rule. Start from empty work folders.
 

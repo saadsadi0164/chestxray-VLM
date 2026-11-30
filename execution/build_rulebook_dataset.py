@@ -1778,6 +1778,128 @@ def load_siim_full_local(
     return records
 
 
+def load_chestx_det_official(
+    root: str | Path,
+    img_cache_dir: str = "./.tmp/training_images",
+    image_size: int = 512,
+    vision_cache: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    ChestX-Det TRAIN split from Deepwise's official release (ChestX_Det_train.json + train images; 3,025 NIH
+    radiographs labelled by certified radiologists, 13 findings). Image-level labels come from `syms` (masks are not
+    used). The test split is never read: the locked test contains ChestX-Det test images.
+    """
+    from PIL import Image
+
+    root_p = Path(root)
+    js = next(iter(sorted(root_p.rglob("ChestX_Det_train.json"))), None)
+    if js is None:
+        raise FileNotFoundError(f"ChestX-Det: ChestX_Det_train.json not under {root_p}")
+    items = json.loads(js.read_text(encoding="utf-8"))
+    imgs = {p.name: p for p in root_p.rglob("*.png") if "test" not in {q.lower() for q in p.parts}}
+    out_img_dir = Path(img_cache_dir) / "chestx_det_official"
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    for it in items:
+        p = imgs.get(it["file_name"])
+        if p is None:
+            continue
+        with Image.open(p) as im:
+            im.load()
+            img_file = _save_resized_image(im.convert("L"), out_img_dir / f"cxdet_{Path(it['file_name']).stem}.jpg",
+                                           image_size, vision_cache=vision_cache)
+        labels = sorted({c for c in (canonicalize_label(s) for s in it.get("syms") or []) if c})
+        stem = Path(it["file_name"]).stem
+        records.append({"source": "ChestX-Det-official", "patient_id": f"chestxdet_official_{stem}",
+                        "group_id": f"chestxdet_official_{stem}", "image_path": img_file,
+                        "findings": [{"label": c, "zone": PATHOLOGY_ONTOLOGY[c]["default_zone"]} for c in labels]})
+    print(f"[Loader] ChestX-Det official train: {len(items)} labelled, loaded {len(records)} "
+          f"({sum(1 for r in records if not r['findings'])} normal)", flush=True)
+    return records
+
+
+FISABIO_CLASSES = ("Negative for Pneumonia", "Typical Appearance", "Indeterminate Appearance", "Atypical Appearance")
+
+
+def load_fisabio_covid(
+    labels_dir: str | Path,
+    images_dir: str | Path,
+    img_cache_dir: str = "./.tmp/training_images",
+    image_size: int = 512,
+    vision_cache: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    SIIM-FISABIO-RSNA COVID-19 study labels (radiologists): "Typical Appearance" -> Pneumonia + Lung Opacity;
+    "Negative for Pneumonia" -> Pneumonia negative only (other opacities possible, so Lung Opacity is left
+    unannotated); "Indeterminate"/"Atypical" -> not used. One image per study; images are any PNG/JPG copy named
+    by image id (e.g. a resized-PNG Kaggle dataset).
+    """
+    from PIL import Image
+
+    lp = Path(labels_dir)
+    st_csv = next(iter(sorted(lp.rglob("train_study_level.csv"))), None)
+    im_csv = next(iter(sorted(lp.rglob("train_image_level.csv"))), None)
+    if st_csv is None or im_csv is None:
+        raise FileNotFoundError(f"FISABIO: train_study_level.csv / train_image_level.csv not under {lp}")
+    with open(st_csv, newline="", encoding="utf-8") as fh:
+        study = {}
+        for r in csv.DictReader(fh):
+            sid = r["id"].replace("_study", "")
+            study[sid] = next((c for c in FISABIO_CLASSES if str(r.get(c, "0")).strip() == "1"), None)
+    files = {p.stem: p for p in Path(images_dir).rglob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg")}
+    out_img_dir = Path(img_cache_dir) / "fisabio_covid"
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    with open(im_csv, newline="", encoding="utf-8") as fh:
+        rows = sorted(csv.DictReader(fh), key=lambda r: r["id"])
+    for r in rows:
+        sid = r["StudyInstanceUID"]
+        iid = r["id"].replace("_image", "")
+        cls = study.get(sid)
+        if sid in seen or cls not in ("Typical Appearance", "Negative for Pneumonia") or iid not in files:
+            continue
+        seen.add(sid)
+        with Image.open(files[iid]) as im:
+            im.load()
+            img_file = _save_resized_image(im.convert("L"), out_img_dir / f"fisabio_{iid}.jpg", image_size,
+                                           vision_cache=vision_cache)
+        pos = cls == "Typical Appearance"
+        rec = {"source": "FISABIO-COVID", "patient_id": f"fisabio_{sid}", "group_id": f"fisabio_{sid}",
+               "image_path": img_file,
+               "findings": ([{"label": c, "zone": PATHOLOGY_ONTOLOGY[c]["default_zone"]}
+                             for c in ("Lung Opacity", "Pneumonia")] if pos else [])}
+        if not pos:
+            rec["unannotated_labels"] = ["Lung Opacity"]
+        records.append(rec)
+    print(f"[Loader] FISABIO-COVID: {len(study)} studies, loaded {len(records)} "
+          f"({sum(1 for r in records if r['findings'])} typical pneumonia, "
+          f"{sum(1 for r in records if not r['findings'])} negative)", flush=True)
+    return records
+
+
+SUPPLEMENTARY_SOURCES = ("RSNA-Pneumonia", "FISABIO-COVID")
+SUPPLEMENTARY_FRACTION = 0.10
+
+
+def split_supplementary(records: list[dict[str, Any]], seed: int = 42) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """
+    Study 4 supplementary pneumonia check: a fixed 10% of RSNA/FISABIO patients (hash of patient id) is held out
+    of training entirely, and so is every other record of those patients (e.g. their NIH images). Report-only.
+    """
+    import hashlib
+
+    def held(pid: str) -> bool:
+        h = int(hashlib.sha256(f"{seed}:supp:{pid}".encode()).hexdigest()[:8], 16)
+        return h / 0xFFFFFFFF < SUPPLEMENTARY_FRACTION
+
+    held_pids = {str(r["patient_id"]) for r in records
+                 if r.get("source") in SUPPLEMENTARY_SOURCES and held(str(r["patient_id"]))}
+    supp = [r for r in records if r.get("source") in SUPPLEMENTARY_SOURCES and str(r["patient_id"]) in held_pids]
+    keep = [r for r in records if str(r["patient_id"]) not in held_pids]
+    return keep, supp, held_pids
+
+
 def load_locked_siim_ids(manifest: str | Path | None) -> set[str]:
     """SIIM ImageIds of the locked test (patient_id `siim_<ImageId>`), to exclude from SIIM training data."""
     if not manifest:
@@ -1954,7 +2076,7 @@ def assert_zero_patient_leakage(
 
 def _source_family(source: Any) -> str:
     s = str(source or "").lower()
-    for key in ("padchest", "chexpert", "siim", "rsna", "nih", "chestx-det", "chestx_det", "vindr"):
+    for key in ("padchest", "chexpert", "siim", "rsna", "fisabio", "nih", "chestx-det", "chestx_det", "vindr"):
         if key in s:
             return key.replace("_", "-")
     return "other"
@@ -2597,6 +2719,13 @@ def main() -> None:
     parser.add_argument("--max-rsna", type=int, default=12000)
     parser.add_argument("--siim-full-dir", default=None, help="Study 4: full SIIM-ACR training set (train-rle.csv + images).")
     parser.add_argument("--max-siim-full", type=int, default=12000)
+    parser.add_argument("--chestx-det-official-dir", default=None,
+                        help="Study 4: Deepwise ChestX-Det release (ChestX_Det_train.json + train images); train split only.")
+    parser.add_argument("--fisabio-labels-dir", default=None,
+                        help="Study 4: SIIM-FISABIO-RSNA COVID-19 competition folder (train_study_level.csv, train_image_level.csv).")
+    parser.add_argument("--fisabio-images-dir", default=None, help="Study 4: images of that competition named by image id.")
+    parser.add_argument("--supplementary-out", default=None,
+                        help="Study 4: write the held-out supplementary pneumonia set (RSNA/FISABIO) to this JSONL.")
     parser.add_argument("--siim-exclude-manifest", default=None,
                         help="Study 4: locked test manifest; its SIIM ImageIds are never used for training.")
     parser.add_argument("--source-val-ratio", action="append", default=[],
@@ -2716,6 +2845,15 @@ def main() -> None:
                 args.siim_full_dir, max_samples=args.max_siim_full, img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size, vision_cache=args.vision_cache,
                 exclude_image_ids=load_locked_siim_ids(args.siim_exclude_manifest), seed=args.seed))
+        if args.chestx_det_official_dir:
+            records.extend(load_chestx_det_official(args.chestx_det_official_dir, img_cache_dir=args.img_cache_dir,
+                                                    image_size=args.image_size, vision_cache=args.vision_cache))
+        if args.fisabio_labels_dir:
+            if not args.fisabio_images_dir:
+                raise SystemExit("--fisabio-labels-dir needs --fisabio-images-dir")
+            records.extend(load_fisabio_covid(args.fisabio_labels_dir, args.fisabio_images_dir,
+                                              img_cache_dir=args.img_cache_dir, image_size=args.image_size,
+                                              vision_cache=args.vision_cache))
         if args.vindr_csv and args.vindr_images:
             records.extend(load_vindr_csv(args.vindr_csv, args.vindr_images, max_samples=args.max_per_source))
         if args.custom_jsonl:
@@ -2729,6 +2867,19 @@ def main() -> None:
     if excluded_ids:
         records, n_excluded = filter_excluded_patients(records, excluded_ids)
         print(f"[Leakage Guard] Excluded {n_excluded} study record(s) matching {len(excluded_ids)} held-out patient IDs.", flush=True)
+
+    # Study 4: supplementary pneumonia check, held out of training entirely (report-only).
+    if args.supplementary_out:
+        records, supp, held = split_supplementary(records, seed=args.seed)
+        sp = Path(args.supplementary_out)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text("".join(json.dumps({
+            "study_id": f"supp_{i:06d}", "patient_id": r["patient_id"], "source": r["source"],
+            "image_path": r["image_path"], "labels": sorted({f["label"] for f in r["findings"]}),
+            "unannotated_labels": r.get("unannotated_labels", [])}) + "\n" for i, r in enumerate(supp)),
+            encoding="utf-8")
+        print(f"[Supplementary] {len(supp)} studies of {len(held)} patients held out to {sp} (never trained on)",
+              flush=True)
 
     # SIIM negatives (backup only) are held out of the split, the balancing and validation entirely.
     siim_negatives = [r for r in records if r.get("siim_negative")]

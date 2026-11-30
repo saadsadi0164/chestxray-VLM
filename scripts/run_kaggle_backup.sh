@@ -373,12 +373,18 @@ stage_data() {
     [[ -d "${RSNA_DIR:-}" ]] || missing+=" RSNA_DIR"
     [[ -f "${RSNA_MAPPING_JSON:-}" ]] || missing+=" RSNA_MAPPING_JSON"
     [[ -d "${SIIM_FULL_DIR:-}" ]] || missing+=" SIIM_FULL_DIR"
+    [[ -d "${CHESTXDET_DIR:-}" ]] || missing+=" CHESTXDET_DIR"
+    [[ -d "${FISABIO_LABELS_DIR:-}" ]] || missing+=" FISABIO_LABELS_DIR"
+    [[ -d "${FISABIO_IMAGES_DIR:-}" ]] || missing+=" FISABIO_IMAGES_DIR"
     if [[ -n "${missing}" ]]; then
       echo "ERROR: STUDY=4 needs these inputs (see KAGGLE_BACKUP_RUNBOOK.md):${missing}" >&2
       return 1
     fi
     SIIM_FLAGS=(--siim-full-dir "${SIIM_FULL_DIR}" --siim-exclude-manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl")
-    S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0)
+    S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0
+              --chestx-det-official-dir "${CHESTXDET_DIR}" --source-val-ratio chestx-det=0
+              --fisabio-labels-dir "${FISABIO_LABELS_DIR}" --fisabio-images-dir "${FISABIO_IMAGES_DIR}"
+              --source-val-ratio fisabio=0 --supplementary-out "${DATA_DIR}/supplementary_pneumonia.jsonl")
   fi
 
   # Study 2: NIH patients with a (near-)twin of any locked-test image are excluded up front (whole patient).
@@ -523,7 +529,7 @@ if exact > 0 or near > 0:
   # Study 2: SIIM validation images are NIH radiographs without NIH patient IDs; NIH training patients with a
   # twin of one are removed from training (validation is never changed).
   local -a twin_train=(--train-source NIH-CXR14)
-  [[ "${STUDY}" == "4" ]] && twin_train+=(--train-source RSNA)
+  [[ "${STUDY}" == "4" ]] && twin_train+=(--train-source RSNA --train-source ChestX-Det)
   "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM "${twin_train[@]}"
   if [[ ! -s "${DATA_DIR}/val_twin_removed.json" ]]; then
     echo "ERROR: the validation-twin check did not write ${DATA_DIR}/val_twin_removed.json" >&2
@@ -766,6 +772,15 @@ with open(p, "r", encoding="utf-8") as fh:
     dec = json.load(fh)
 print("DECISION:", dec.get("decision"))
 ' "${TEST_DIR}/decision.json"
+
+  # Study 4: supplementary pneumonia check on held-out RSNA/FISABIO patients (report-only, after the decision).
+  if [[ "${STUDY}" == "4" ]]; then
+    "${PYTHON_BIN}" execution/supplementary_eval.py \
+      --train-output-dir "${TRAIN_DIR}" \
+      --calib-dir "${CALIB2_DIR}" \
+      --manifest "${DATA_DIR}/supplementary_pneumonia.jsonl" \
+      --out "${TEST_DIR}/supplementary_pneumonia.json" || echo "WARNING: supplementary check failed (report-only)." >&2
+  fi
 }
 
 stage_cleanup() {

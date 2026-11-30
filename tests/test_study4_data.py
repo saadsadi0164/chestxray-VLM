@@ -172,3 +172,60 @@ class TestQualityFilter(unittest.TestCase):
             self.assertEqual(rep["reasons"]["train:identical_to_validation_image"], 1)
             with self.assertRaises(FileExistsError):
                 quality_filter(d, workers=1)
+
+
+class TestMoreSources(unittest.TestCase):
+    def test_chestx_det_official_reads_train_split_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "cxdet"
+            _png(d / "train" / "100.png")
+            _png(d / "train" / "101.png")
+            _png(d / "test" / "200.png")
+            (d / "ChestX_Det_train.json").write_text(json.dumps([
+                {"file_name": "100.png", "syms": ["Cardiomegaly", "Diffuse Nodule"], "boxes": [], "polygons": []},
+                {"file_name": "101.png", "syms": [], "boxes": [], "polygons": []},
+                {"file_name": "200.png", "syms": ["Effusion"], "boxes": [], "polygons": []}]))
+            recs = b.load_chestx_det_official(d, img_cache_dir=str(root / "c"))
+            self.assertEqual([r["patient_id"] for r in recs], ["chestxdet_official_100", "chestxdet_official_101"])
+            self.assertEqual({f["label"] for f in recs[0]["findings"]}, {"Cardiomegaly", "Nodule"})
+            self.assertEqual(canonical_source(recs[0]["source"]), "ChestX-Det")
+
+    def test_fisabio_typical_and_negative_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lab").mkdir()
+            (root / "lab" / "train_study_level.csv").write_text(
+                "id,Negative for Pneumonia,Typical Appearance,Indeterminate Appearance,Atypical Appearance\n"
+                "s1_study,0,1,0,0\ns2_study,1,0,0,0\ns3_study,0,0,1,0\n")
+            (root / "lab" / "train_image_level.csv").write_text(
+                "id,boxes,label,StudyInstanceUID\ni1_image,,,s1\ni1b_image,,,s1\ni2_image,,,s2\ni3_image,,,s3\n")
+            for i in ("i1", "i1b", "i2", "i3"):
+                _png(root / "img" / f"{i}.png")
+            recs = b.load_fisabio_covid(root / "lab", root / "img", img_cache_dir=str(root / "c"))
+            by = {r["patient_id"]: r for r in recs}
+            self.assertEqual(set(by), {"fisabio_s1", "fisabio_s2"})  # one image per study, indeterminate unused
+            self.assertEqual({f["label"] for f in by["fisabio_s1"]["findings"]}, {"Lung Opacity", "Pneumonia"})
+            self.assertEqual(by["fisabio_s2"]["unannotated_labels"], ["Lung Opacity"])
+            m = vision_aux_mask({"source": "FISABIO-COVID", "labels": [], "unannotated_labels": ["Lung Opacity"]})
+            self.assertEqual((m[AUX_CLASS_TO_IDX["Pneumonia"]], m[AUX_CLASS_TO_IDX["Lung Opacity"]]), (1.0, 0.0))
+            self.assertEqual(m[AUX_CLASS_TO_IDX["Effusion"]], 0.0)
+
+    def test_supplementary_holdout_removes_every_record_of_held_patients(self):
+        recs = [{"source": "RSNA-Pneumonia", "patient_id": f"nih_{i}", "findings": []} for i in range(400)]
+        recs += [{"source": "NIH-CXR14", "patient_id": f"nih_{i}", "findings": []} for i in range(400)]
+        keep, supp, held = b.split_supplementary(recs)
+        self.assertTrue(20 <= len(held) <= 70)
+        self.assertEqual(len(supp), len(held))
+        self.assertFalse({r["patient_id"] for r in keep} & held)
+        self.assertEqual(b.split_supplementary(recs)[2], held)  # deterministic
+
+    def test_supplementary_summary(self):
+        from execution.supplementary_eval import summarize
+        rows = [{"study_id": "a", "source": "RSNA-Pneumonia", "labels": ["Lung Opacity", "Pneumonia"]},
+                {"study_id": "b", "source": "RSNA-Pneumonia", "labels": []},
+                {"study_id": "c", "source": "FISABIO-COVID", "labels": [], "unannotated_labels": ["Lung Opacity"]}]
+        m = summarize(rows, {"a": ["Pneumonia"], "b": ["Edema"], "c": []})
+        self.assertEqual(m["all: pneumonia sensitivity"]["rate"], 1.0)
+        self.assertEqual(m["RSNA-Pneumonia: false alarm on normal radiographs"]["rate"], 1.0)
+        self.assertNotIn("FISABIO-COVID: false alarm on normal radiographs", m)

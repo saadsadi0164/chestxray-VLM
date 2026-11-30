@@ -37,7 +37,7 @@ from execution.vision_core import (
 LOGGER = logging.getLogger(__name__)
 
 VAL_SPLIT_SALT = "vision-val-v1:"
-ALLOWED_CANONICAL_SOURCES = ("ChestX-Det", "CheXpert", "PadChest-GR", "SIIM", "NIH-CXR14", "RSNA")
+ALLOWED_CANONICAL_SOURCES = ("ChestX-Det", "CheXpert", "PadChest-GR", "SIIM", "NIH-CXR14", "RSNA", "FISABIO")
 ALLOWED_IMAGE_MODES = frozenset({"L", "I", "I;16", "RGB", "RGBA"})
 # RGBA is accepted only when the alpha channel is fully opaque: preprocessing ignores alpha, so an
 # opaque RGBA image gives exactly the same model input as its RGB version. Any transparency fails.
@@ -149,8 +149,10 @@ def canonical_source(source: Any) -> str:
         return "NIH-CXR14"
     if s == "rsna" or s.startswith("rsna-") or s.startswith("rsna_"):
         return "RSNA"
+    if s == "fisabio" or s.startswith("fisabio-") or s.startswith("fisabio_"):
+        return "FISABIO"
     raise ValueError(
-        f"Unsupported source {source!r}; expected ChestX-Det, CheXpert, PadChest-GR, SIIM, NIH-CXR14 or RSNA"
+        f"Unsupported source {source!r}; expected ChestX-Det, CheXpert, PadChest-GR, SIIM, NIH-CXR14, RSNA or FISABIO"
     )
 
 
