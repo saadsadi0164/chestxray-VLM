@@ -4,50 +4,63 @@ Path: execution/analyze_xray.py
 
 Layer 3 deterministic execution module combining:
   - Stage 1: 4-Model Multi-Resolution Ensemble CAD + 16x16 Spatial CAM (ensemble_cad.py)
-  - Stage 2: SmolVLM-500M-Instruct + QLoRA Medical Adapter (./chestxray_smolvlm_lora)
-  - Clause-level Anti-Hallucination Sentence Guardrail & 5-Rule Clinical Rulebook Synthesis
+  - Stage 2: SmolVLM-500M-Instruct + LoRA medical adapter
+      * v1 adapter (OpenI, no `rulebook_v2.json`): free-text commentary, filtered clause-by-clause.
+      * v2 adapter (`rulebook_v2.json` present): CAD-Authenticator. It receives the CAD alerts in the
+        exact training prompt format, and its Section 2/3 verdict is parsed to mark every CAD finding
+        as VLM-confirmed or not-confirmed (Rule 5 phrasing is downgraded on disagreement).
+  - 5-Rule Clinical Rulebook report synthesis grounded on Stage 1.
 """
 
 from __future__ import annotations
 
 import gc
-import glob
+import json
 import os
 import re
 import sys
 import time
+import traceback
+from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import torch
 from PIL import Image
-from peft import PeftModel
-from transformers import AutoModelForImageTextToText, AutoProcessor
 
+from execution.build_rulebook_dataset import (
+    NO_CAD_FINDINGS_SUMMARY,
+    PATHOLOGY_ONTOLOGY,
+    PURE_USER_PROMPT,
+    SYSTEM_RULEBOOK,
+    build_cad_prompt,
+    canonicalize_label,
+    format_cad_summary,
+    parse_report_findings,
+    validate_rulebook_compliance,
+)
 from execution.ensemble_cad import (
-    CLASS_CALIBRATION_GATES,
+    VALID_IMAGE_EXTENSIONS,
     evaluate_single_image,
     load_multi_resolution_ensemble,
     resolve_cnn_device,
+    resolve_sensitivity_offset,
 )
+from execution.imaging import display_rgb, load_xray_image, normalize_cxr_to_rgb
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_MODEL = "HuggingFaceTB/SmolVLM-500M-Instruct"
 DEFAULT_ADAPTER_PATH = "./chestxray_smolvlm_lora"
+DEFAULT_SAMPLE_XRAY = REPO_ROOT / "1002_IM-0004-1001.dcm.png"
 
-SYSTEM_RULEBOOK = (
-    "You are an expert diagnostic chest X-ray AI radiologist following the 5-Rule Clinical Rulebook:\n"
-    "1. Systematic Search: Evaluate airways, lungs/pleura, mediastinum, heart, and bones.\n"
-    "2. Observation Before Etiology: Describe physical visual findings FIRST before stating the diagnosis.\n"
-    "3. Spatial Grounding: Include the exact anatomical location for every positive finding.\n"
-    "4. Explicit Negatives: State the absence of unmentioned critical acute pathologies "
-    "(pneumothorax, pleural effusion, focal consolidation, pulmonary edema).\n"
-    "5. Uncertainty Calibration: Use calibrated diagnostic phrasing when findings are mild or overlapping.\n\n"
-    "Format the report in these exact 3 sections:\n"
-    "1. Systematic Visual Findings\n"
-    "2. Spatial Localization\n"
-    "3. Clinical Impression"
-)
+__all__ = [
+    "SYSTEM_RULEBOOK",
+    "ChestXRayPipeline",
+    "filter_unverified_vlm_sentences",
+    "find_default_xray",
+    "synthesize_audited_rulebook_report",
+]
 
 ALL_PATHOLOGY_STEMS: dict[str, list[str]] = {
     "Pneumothorax": ["pneumothora"],
@@ -97,26 +110,104 @@ _SECTION_HEADER_RE = re.compile(
     r"^(?:[12345]\.|#|\*\*|visual findings:|clinical impression)",
     flags=re.IGNORECASE,
 )
+_WORD_RE = re.compile(r"[A-Za-z]+")
+
+# Rule 5 phrasing ladder (strongest -> weakest)
+_CALIBRATION_PHRASES = [
+    "Findings are strongly consistent with",
+    "Radiographic appearance is consistent with",
+    "Mild or borderline radiographic features suggestive of",
+]
 
 
+# =====================================================================
+# Device / loading helpers
+# =====================================================================
 def resolve_llm_device(preferred: str = "auto") -> tuple[str, torch.dtype]:
-    """Selects optimal device and safe dtype (float16 on MPS/CUDA, float32 on CPU)."""
+    """Selects device and a safe dtype (float16 on CUDA/MPS, float32 on CPU)."""
     if preferred == "auto":
-        if torch.backends.mps.is_available():
-            return "mps", torch.float16
         if torch.cuda.is_available():
-            return "cuda", torch.float16
-        return "cpu", torch.float32
+            preferred = "cuda"
+        elif torch.backends.mps.is_available():
+            preferred = "mps"
+        else:
+            preferred = "cpu"
     dtype = torch.float16 if preferred in ("mps", "cuda") else torch.float32
     return preferred, dtype
 
 
 def _load_hf_with_offline_fallback(loader_fn, model_id: str, **kwargs):
-    """Tries local Hugging Face cache first to avoid DNS timeouts when offline."""
+    """Tries the local Hugging Face cache first (avoids DNS timeouts offline), then the Hub."""
     try:
         return loader_fn(model_id, local_files_only=True, **kwargs)
     except Exception:
         return loader_fn(model_id, local_files_only=False, **kwargs)
+
+
+def _load_vlm_base(model_id: str, dtype: torch.dtype) -> Any:
+    """Loads the base VLM across Transformers 4.x (`torch_dtype`) and 5.x (`dtype`)."""
+    from transformers import AutoModelForImageTextToText
+
+    last_exc: Exception | None = None
+    for dtype_key in ("dtype", "torch_dtype"):
+        try:
+            return _load_hf_with_offline_fallback(
+                AutoModelForImageTextToText.from_pretrained,
+                model_id,
+                low_cpu_mem_usage=True,
+                **{dtype_key: dtype},
+            )
+        except TypeError as exc:
+            last_exc = exc
+    raise RuntimeError(f"Could not load base VLM '{model_id}': {last_exc}")
+
+
+def resolve_adapter_path(adapter_path: str | os.PathLike[str] | None) -> Path | None:
+    """Resolves an adapter dir relative to the CWD first, then to the repository root."""
+    if not adapter_path:
+        return None
+    p = Path(adapter_path).expanduser()
+    if p.is_dir():
+        return p.resolve()
+    if not p.is_absolute() and (REPO_ROOT / p).is_dir():
+        return (REPO_ROOT / p).resolve()
+    return None
+
+
+def _empty_device_cache(device: str) -> None:
+    gc.collect()
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
+# =====================================================================
+# Guardrails & report synthesis
+# =====================================================================
+_RADIOLOGY_TERM_RE = re.compile(
+    r"\b(?:lung|pulmonar|pleura|heart|cardi|mediastin|trache|airway|bronch|rib|bone|osseous|skelet|"
+    r"diaphragm|costophrenic|hil(?:ar|um)|aort|opacit|silhouette|thora|chest|apex|apical|bas(?:e|al|ilar)|"
+    r"lobe|lobar|zone|parenchym|vascula|clavic|spine|sternum|effusion|pneumo|atelecta|consolidat|edema|"
+    r"nodul|mass|lesion|fibros|emphysem|fractur|hernia|calcif|device|catheter|tube|pacemaker|radiograph)",
+    flags=re.IGNORECASE,
+)
+
+
+def _looks_like_language(sentence: str) -> bool:
+    """
+    Rejects degenerate or off-topic generations (token soup, repeated fragments) before they
+    reach a report: a kept sentence must be mostly words, not repetitive, and mention at least
+    one chest-radiology term.
+    """
+    words = _WORD_RE.findall(sentence)
+    if len(words) < 4:
+        return False
+    if len(set(w.lower() for w in words)) < 0.5 * len(words):
+        return False
+    if sum(len(w) for w in words) < 0.6 * len(sentence.replace(" ", "")):
+        return False
+    return bool(_RADIOLOGY_TERM_RE.search(sentence))
 
 
 def filter_unverified_vlm_sentences(
@@ -124,7 +215,7 @@ def filter_unverified_vlm_sentences(
     allowed_raw_labels: set[str],
 ) -> list[str]:
     """
-    Clause-level anti-hallucination guardrail:
+    Clause-level anti-hallucination guardrail (used for free-text v1 commentary):
       - Splits sentences into clauses BEFORE applying negation masking, so a normal
         first clause ('Heart is normal, and there is pneumothorax') cannot mask an
         unverified pathology in a later clause.
@@ -147,6 +238,8 @@ def filter_unverified_vlm_sentences(
         if not s_clean or len(s_clean) <= 15:
             continue
         if _SECTION_HEADER_RE.match(s_clean) or _PROMPT_ECHO_RE.search(s_clean):
+            continue
+        if not _looks_like_language(s_clean):
             continue
 
         # Block "normal chest" claims when CAD verified real pathology above Dual-Gate
@@ -179,15 +272,34 @@ def filter_unverified_vlm_sentences(
     return kept[:2]
 
 
+def _calibration_phrase(cal_p: float, raw_p: float, vlm_check: str | None) -> str:
+    """Rule 5: probability-calibrated phrasing, downgraded one level when the v2 VLM does not concur."""
+    if cal_p >= 0.72 and raw_p >= 0.40:
+        level = 0
+    elif cal_p >= 0.62:
+        level = 1
+    else:
+        level = 2
+    if vlm_check == "not confirmed":
+        level = min(level + 1, len(_CALIBRATION_PHRASES) - 1)
+    return _CALIBRATION_PHRASES[level]
+
+
 def synthesize_audited_rulebook_report(
     vlm_raw_text: str,
     cad_findings: list[dict[str, Any]],
     total_cad_models: int,
     use_vlm_commentary: bool = True,
+    vlm_only_findings: dict[str, str | None] | None = None,
+    vlm_note: str | None = None,
 ) -> str:
     """
-    Constructs a strict 5-Rule Clinical Rulebook report grounded on verified Stage 1
-    CAD observations, spatial CAM localization, and audited VLM commentary.
+    Constructs a strict 5-Rule Clinical Rulebook report grounded on verified Stage 1 CAD
+    observations and spatial CAM localization.
+
+    - `cad_findings[i]["vlm_check"]` ('confirmed' / 'not confirmed' / None) comes from a v2 adapter.
+    - `vlm_raw_text` free-text sentences (v1 adapter) are only added after the clause guardrail.
+    - `vlm_only_findings` are listed separately as unverified (never mixed into the CAD impression).
     """
     detected_raw_labels = {d["raw_label"] for d in cad_findings}
 
@@ -239,16 +351,12 @@ def synthesize_audited_rulebook_report(
 
             cal_p = item["cal_prob"]
             raw_p = item["raw_prob"]
-            if cal_p >= 0.72 and raw_p >= 0.40:
-                cal_phrase = "Findings are strongly consistent with"
-            elif cal_p >= 0.62:
-                cal_phrase = "Radiographic appearance is consistent with"
-            else:
-                cal_phrase = "Mild or borderline radiographic features suggestive of"
-
+            vlm_check = item.get("vlm_check")
+            cal_phrase = _calibration_phrase(cal_p, raw_p, vlm_check)
+            vlm_tag = f" | VLM visual check: {vlm_check}" if vlm_check else ""
             imp_entries.append(
                 f"{idx}. {cal_phrase} {item['clinical_name']} involving the {loc_lower} "
-                f"(Ensemble Calibrated: {cal_p:.0%} | Raw Sigmoid: {raw_p:.0%})"
+                f"(Ensemble Calibrated: {cal_p:.0%} | Raw Sigmoid: {raw_p:.0%}{vlm_tag})"
             )
 
         if not ({"Cardiomegaly", "Enlarged Cardiomediastinum"} & detected_raw_labels):
@@ -260,6 +368,18 @@ def synthesize_audited_rulebook_report(
         sec1 = ". ".join(obs_sentences) + ". " + neg_sentence
         sec2 = "; ".join(loc_entries) + "."
         sec3 = "\n".join(imp_entries) + "\nClinical correlation is recommended."
+
+    if vlm_only_findings:
+        extras = "; ".join(
+            f"{PATHOLOGY_ONTOLOGY[c]['clinical_name']}" + (f" ({z})" if z else "")
+            for c, z in vlm_only_findings.items()
+        )
+        sec3 += (
+            f"\nAdditional VLM-only observation(s), NOT verified by the CAD ensemble "
+            f"(low confidence, review the image): {extras}."
+        )
+    if vlm_note:
+        sec3 += f"\n[{vlm_note}]"
 
     ensemble_header = (
         f"[Multi-Resolution Ensemble ({total_cad_models} Models: 224x224 + 512x512) + Quorum Dual-Gate Audit]\n"
@@ -281,28 +401,68 @@ def synthesize_audited_rulebook_report(
     )
 
 
+def _cad_canonical_label(raw_label: str) -> str | None:
+    """Maps a TorchXRayVision label (e.g. 'Pleural_Thickening') onto the VLM training ontology."""
+    return canonicalize_label(raw_label)
+
+
+# Labels that describe the same radiographic process at different specificity. A VLM finding in the
+# same group counts as agreement with a CAD alert (e.g. CAD "lung opacity" vs VLM "consolidation").
+_RELATED_LABEL_GROUPS: list[set[str]] = [
+    {"Lung Opacity", "Infiltration", "Consolidation", "Pneumonia"},
+    {"Cardiomegaly", "Enlarged Cardiomediastinum"},
+    {"Mass", "Nodule", "Lung Lesion"},
+    {"Fibrosis", "ILD"},
+]
+
+
+def _related_labels(canon: str | None) -> set[str]:
+    related = {canon} if canon else set()
+    for group in _RELATED_LABEL_GROUPS:
+        if canon in group:
+            related |= group
+    return related
+
+
+# =====================================================================
+# Pipeline
+# =====================================================================
 class ChestXRayPipeline:
     """
-    Unified ChestXStudio Inference Pipeline.
-    Supports:
-      - Stage 1 CAD Ensemble (4 multi-resolution models + 16x16 CAM)
-      - Stage 2 SmolVLM-500M-Instruct + QLoRA medical adapter (do_image_splitting=False)
-      - Audited Rulebook synthesis or standalone Pure-VLM mode
+    Unified ChestXStudio inference pipeline:
+      - Stage 1 CAD ensemble (4 multi-resolution models + 16x16 CAM)
+      - Stage 2 SmolVLM-500M-Instruct + LoRA adapter (do_image_splitting=False)
+      - Audited rulebook synthesis or standalone pure-VLM mode
     """
 
     def __init__(
         self,
         base_model_id: str = DEFAULT_BASE_MODEL,
-        adapter_path: str = DEFAULT_ADAPTER_PATH,
+        adapter_path: str | None = DEFAULT_ADAPTER_PATH,
         use_lora: bool = True,
         load_cad: bool = True,
+        load_vlm: bool = True,
         cnn_device: str = "auto",
         llm_device: str = "auto",
     ):
         self.base_model_id = base_model_id
-        self.adapter_path = adapter_path
-        self.use_lora = use_lora and os.path.isdir(adapter_path)
-        self.is_rulebook_v2 = os.path.isfile(os.path.join(adapter_path, "rulebook_v2.json"))
+        resolved_adapter = resolve_adapter_path(adapter_path) if use_lora else None
+        if use_lora and resolved_adapter is None:
+            print(
+                f"[VLM Engine] WARNING: adapter '{adapter_path}' not found -> using the UN-ADAPTED base model. "
+                "Reports will NOT reflect any medical fine-tuning."
+            )
+        self.adapter_path = str(resolved_adapter) if resolved_adapter else None
+        self.use_lora = resolved_adapter is not None
+
+        self.adapter_meta: dict[str, Any] = {}
+        if self.use_lora and (resolved_adapter / "rulebook_v2.json").is_file():
+            try:
+                self.adapter_meta = json.loads((resolved_adapter / "rulebook_v2.json").read_text(encoding="utf-8"))
+            except Exception:
+                self.adapter_meta = {"rulebook_format": "unknown"}
+        self.is_rulebook_v2 = bool(self.adapter_meta)
+        self.vlm_image_size = int(self.adapter_meta.get("image_size", 512) or 512)
 
         self.cnn_device = resolve_cnn_device(cnn_device)
         self.llm_device, self.llm_dtype = resolve_llm_device(llm_device)
@@ -314,56 +474,92 @@ class ChestXRayPipeline:
 
         self.processor = None
         self.llm_model = None
-        self._load_vlm()
+        if load_vlm:
+            self._load_vlm()
 
-    def _load_vlm(self) -> None:
-        print(f"[VLM Engine] Loading {self.base_model_id} on {self.llm_device.upper()} ({self.llm_dtype})...")
-        proc_source = self.adapter_path if self.use_lora else self.base_model_id
-        try:
-            self.processor = _load_hf_with_offline_fallback(AutoProcessor.from_pretrained, proc_source)
-        except Exception:
-            self.processor = _load_hf_with_offline_fallback(AutoProcessor.from_pretrained, self.base_model_id)
+    # ------------------------------------------------------------------
+    @property
+    def has_cad(self) -> bool:
+        return bool(self.ensemble_224)
 
-        self.processor.image_processor.do_image_splitting = False
-        if hasattr(self.processor, "tokenizer"):
-            self.processor.tokenizer.padding_side = "left"
+    @property
+    def has_vlm(self) -> bool:
+        return self.llm_model is not None
 
-        base_model = _load_hf_with_offline_fallback(
-            AutoModelForImageTextToText.from_pretrained,
-            self.base_model_id,
-            dtype=self.llm_dtype,
-            low_cpu_mem_usage=True,
-        )
+    @property
+    def total_cad_models(self) -> int:
+        return len(self.ensemble_224) + (1 if self.resnet_512 is not None else 0)
 
-        if self.use_lora:
-            print(f"[VLM Engine] Attaching QLoRA medical adapter: {self.adapter_path}")
-            model = PeftModel.from_pretrained(base_model, self.adapter_path)
+    def describe(self) -> str:
+        """One-line summary of what is loaded (for UIs/logs)."""
+        if not self.has_vlm:
+            vlm = "VLM: not loaded"
+        elif not self.use_lora:
+            vlm = "VLM: base model (NO adapter)"
         else:
-            model = base_model
+            kind = "v2 rulebook/CAD-authenticator" if self.is_rulebook_v2 else "v1 OpenI"
+            vlm = f"VLM: {Path(self.adapter_path).name} ({kind})"
+        cad = f"CAD: {self.total_cad_models} models on {self.cnn_device.upper()}" if self.has_cad else "CAD: not loaded"
+        return f"{cad} | {vlm} on {self.llm_device.upper()}"
+
+    # ------------------------------------------------------------------
+    def _load_vlm(self) -> None:
+        from transformers import AutoProcessor
+
+        print(f"[VLM Engine] Loading {self.base_model_id} on {self.llm_device.upper()} ({self.llm_dtype})...")
+        processor = None
+        if self.use_lora:
+            try:
+                processor = _load_hf_with_offline_fallback(AutoProcessor.from_pretrained, self.adapter_path)
+            except Exception:
+                processor = None
+        if processor is None:
+            processor = _load_hf_with_offline_fallback(AutoProcessor.from_pretrained, self.base_model_id)
+
+        processor.image_processor.do_image_splitting = False
+        if hasattr(processor, "tokenizer"):
+            processor.tokenizer.padding_side = "left"
+
+        model = _load_vlm_base(self.base_model_id, self.llm_dtype)
+        if self.use_lora:
+            from peft import PeftModel
+
+            print(f"[VLM Engine] Attaching LoRA medical adapter: {self.adapter_path}")
+            model = PeftModel.from_pretrained(model, self.adapter_path)
+            try:
+                model = model.merge_and_unload()  # plain model -> faster generation, identical outputs
+            except Exception as exc:
+                print(f"[VLM Engine] Adapter kept unmerged ({exc})")
 
         self.llm_model = model.to(device=self.llm_device, dtype=self.llm_dtype)
         self.llm_model.eval()
-        print("[VLM Engine] SmolVLM ready.")
+        self.processor = processor
+        print(f"[VLM Engine] Ready. {self.describe()}")
+
+    def _prepare_vlm_image(self, image: Image.Image) -> Image.Image:
+        if self.is_rulebook_v2:
+            # Must match training exactly (build_rulebook_dataset caches images this way).
+            return normalize_cxr_to_rgb(image, image_size=self.vlm_image_size)
+        if image.mode in ("L", "RGB", "RGBA", "P", "LA"):
+            return image.convert("RGB").resize((512, 512))
+        return normalize_cxr_to_rgb(image, image_size=512)  # 12/16-bit: avoid PIL saturation
 
     def _generate_vlm_text(
         self,
         image: Image.Image,
         user_prompt: str,
-        max_new_tokens: int = 384,
+        max_new_tokens: int = 512,
     ) -> str:
-        if self.is_rulebook_v2:
-            from execution.build_rulebook_dataset import normalize_cxr_to_rgb
-            image_rgb = normalize_cxr_to_rgb(image, image_size=512)
-        else:
-            image_rgb = image.convert("RGB").resize((512, 512))
+        if not self.has_vlm:
+            raise RuntimeError("VLM is not loaded.")
+        image_rgb = self._prepare_vlm_image(image)
         if self.is_rulebook_v2 or not self.use_lora:
             messages = [
                 {"role": "system", "content": [{"type": "text", "text": SYSTEM_RULEBOOK}]},
                 {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": user_prompt}]},
             ]
         else:
-            # OpenI v1 adapter was trained without a system role; match its native user prompt
-            # to avoid system-prompt echo while preserving systematic findings -> impression order.
+            # OpenI v1 adapter was trained without a system role; match its native user prompt.
             native_prompt = (
                 f"{user_prompt}\n"
                 "Examine this frontal chest X-ray. Provide systematic physical findings first, "
@@ -372,11 +568,7 @@ class ChestXRayPipeline:
             messages = [
                 {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": native_prompt}]},
             ]
-        prompt = self.processor.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
+        prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
         inputs = self.processor(text=[prompt], images=[[image_rgb]], return_tensors="pt")
         inputs = {
             k: v.to(device=self.llm_device, dtype=self.llm_dtype) if v.is_floating_point() else v.to(device=self.llm_device)
@@ -384,27 +576,25 @@ class ChestXRayPipeline:
         }
 
         input_len = inputs["input_ids"].shape[1]
-        with torch.no_grad():
-            output_ids = self.llm_model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                repetition_penalty=1.08 if self.is_rulebook_v2 else 1.15,
-            )
-        decoded = self.processor.decode(output_ids[0][input_len:], skip_special_tokens=True).strip()
-
-        del inputs, output_ids
-        gc.collect()
-        if self.llm_device == "mps":
-            torch.mps.empty_cache()
-        elif self.llm_device == "cuda":
-            torch.cuda.empty_cache()
+        try:
+            with torch.inference_mode():
+                output_ids = self.llm_model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    repetition_penalty=1.08 if self.is_rulebook_v2 else 1.15,
+                )
+            decoded = self.processor.decode(output_ids[0][input_len:], skip_special_tokens=True).strip()
+        finally:
+            del inputs
+            _empty_device_cache(self.llm_device)
         return decoded
 
+    # ------------------------------------------------------------------
     def analyze(
         self,
-        image: Image.Image,
-        sensitivity_mode: str = "Balanced Clinical (Recommended)",
+        image: Image.Image | str | os.PathLike[str],
+        sensitivity_mode: str | float = "balanced",
         use_vlm: bool = True,
         mode: str = "audited",
     ) -> dict[str, Any]:
@@ -412,105 +602,134 @@ class ChestXRayPipeline:
         Runs end-to-end chest radiograph interpretation.
 
         Args:
-            image: PIL.Image input
-            sensitivity_mode: Screening sensitivity mode string
-            use_vlm: Whether to invoke SmolVLM commentary in audited mode
-            mode: 'audited' (Stage 1 CAD + Stage 2 LoRA VLM + Guardrail) or 'pure_vlm'
+            image: PIL image or path (12/16-bit PNG/TIFF supported)
+            sensitivity_mode: 'sensitive' | 'balanced' | 'specific' (UI labels also accepted)
+            use_vlm: whether to run the VLM in audited mode
+            mode: 'audited' (Stage 1 CAD + Stage 2 VLM) or 'pure_vlm'
+        Returns a dict with: report, overlay_img, telemetry_rows, cad_findings, near_misses,
+        vlm_raw_text, vlm_findings, format_ok, format_errors, warnings, latency_seconds, mode.
         """
         if image is None:
             raise ValueError("Input image cannot be None.")
-
+        image = load_xray_image(image)
         t0 = time.perf_counter()
+        warnings: list[str] = []
 
-        if mode == "pure_vlm" or not self.ensemble_224:
+        if mode == "pure_vlm" or not self.has_cad:
+            if mode != "pure_vlm":
+                warnings.append("CAD ensemble not loaded; ran the VLM alone.")
+            if not self.has_vlm:
+                raise RuntimeError("Neither the CAD ensemble nor the VLM is loaded.")
             raw_report = self._generate_vlm_text(
                 image,
-                "Analyze this chest X-ray step-by-step according to the 5-Rule Clinical Rulebook.",
-                max_new_tokens=384 if self.is_rulebook_v2 else 250,
+                PURE_USER_PROMPT,
+                max_new_tokens=512 if self.is_rulebook_v2 else 250,
             )
+            fmt_ok, fmt_errs = validate_rulebook_compliance(raw_report)
             return {
                 "report": raw_report,
-                "overlay_img": image.convert("RGB"),
+                "overlay_img": display_rgb(image),
                 "telemetry_rows": [],
                 "cad_findings": [],
                 "near_misses": [],
+                "vlm_raw_text": raw_report,
+                "vlm_findings": parse_report_findings(raw_report) if self.is_rulebook_v2 else {},
+                "format_ok": fmt_ok,
+                "format_errors": fmt_errs,
+                "warnings": warnings,
                 "latency_seconds": round(time.perf_counter() - t0, 2),
                 "mode": "pure_vlm",
             }
-
-        if "High Sensitivity" in sensitivity_mode:
-            sens_offset = 0.04
-        elif "High Specificity" in sensitivity_mode:
-            sens_offset = -0.05
-        else:
-            sens_offset = 0.0
 
         cad_res = evaluate_single_image(
             image,
             ensemble_224=self.ensemble_224,
             resnet_512=self.resnet_512,
-            sensitivity_offset=sens_offset,
+            sensitivity_offset=resolve_sensitivity_offset(sensitivity_mode),
             device_str=self.cnn_device,
         )
-        cad_findings = cad_res["top_findings"]
+        cad_findings = [dict(d) for d in cad_res["top_findings"]]
+        telemetry_rows = [list(r) for r in cad_res["telemetry_rows"]]
 
         raw_vlm_text = ""
-        if use_vlm:
-            if self.is_rulebook_v2:
-                if not cad_findings:
-                    cad_summary = "No acute cardiopulmonary pathology detected above Dual-Gate threshold"
-                else:
-                    cad_summary = "; ".join(
-                        "{} at {}".format(d["clinical_name"], d["location"])
-                        for d in cad_findings[:4]
+        vlm_findings: dict[str, str | None] = {}
+        vlm_only: dict[str, str | None] = {}
+        vlm_note: str | None = None
+        if use_vlm and not self.has_vlm:
+            warnings.append("VLM not loaded; report is CAD-only.")
+        elif use_vlm:
+            try:
+                if self.is_rulebook_v2:
+                    cad_summary = format_cad_summary(
+                        [{"label": d["raw_label"], "zone": d["location"]} for d in cad_findings]
                     )
-                user_prompt = (
-                    f"Candidate Ensemble CAD findings: {cad_summary}.\n"
-                    "Authenticate these CAD alerts against the radiograph and analyze this chest X-ray "
-                    "step-by-step according to the 5-Rule Clinical Rulebook."
-                )
-                raw_vlm_text = self._generate_vlm_text(image, user_prompt, max_new_tokens=384)
-            else:
-                if not cad_findings:
-                    cad_summary = "No acute cardiopulmonary pathology detected above Dual-Gate threshold."
+                    raw_vlm_text = self._generate_vlm_text(image, build_cad_prompt(cad_summary), max_new_tokens=512)
+                    vlm_findings = parse_report_findings(raw_vlm_text)
+                    covered: set[str] = set()
+                    for d in cad_findings:
+                        related = _related_labels(_cad_canonical_label(d["raw_label"]))
+                        covered |= related
+                        d["vlm_check"] = "confirmed" if related & set(vlm_findings) else "not confirmed"
+                    vlm_only = {c: z for c, z in vlm_findings.items() if c not in covered}
+                    fmt_ok, _ = validate_rulebook_compliance(raw_vlm_text)
+                    if not fmt_ok:
+                        vlm_note = "VLM output did not follow the 3-section format; its verdict may be unreliable"
                 else:
-                    cad_summary = "; ".join(
-                        "{} at {} (Calibrated: {:.0%})".format(d["clinical_name"], d["location"], d["cal_prob"])
-                        for d in cad_findings
-                    )
-                user_prompt = (
-                    f"Verified Ensemble CAD findings: {cad_summary}\n"
-                    "Analyze this chest X-ray step-by-step according to the 5-Rule Clinical Rulebook."
-                )
-                raw_vlm_text = self._generate_vlm_text(image, user_prompt, max_new_tokens=160)
+                    if not cad_findings:
+                        cad_summary = NO_CAD_FINDINGS_SUMMARY + "."
+                    else:
+                        cad_summary = "; ".join(
+                            "{} at {} (Calibrated: {:.0%})".format(d["clinical_name"], d["location"], d["cal_prob"])
+                            for d in cad_findings
+                        )
+                    user_prompt = f"Verified Ensemble CAD findings: {cad_summary}\n{PURE_USER_PROMPT}"
+                    raw_vlm_text = self._generate_vlm_text(image, user_prompt, max_new_tokens=160)
+            except Exception as exc:  # CAD report must survive a VLM failure
+                traceback.print_exc()
+                warnings.append(f"VLM generation failed ({type(exc).__name__}: {exc}); report is CAD-only.")
+                raw_vlm_text = ""
 
-        total_models = len(self.ensemble_224) + (1 if self.resnet_512 is not None else 0)
+        if any("vlm_check" in d for d in cad_findings):
+            checks = {d["clinical_name"].title(): d["vlm_check"] for d in cad_findings}
+            for row in telemetry_rows:
+                row.append(checks.get(row[0], "-"))
+
         final_report = synthesize_audited_rulebook_report(
-            raw_vlm_text,
+            "" if self.is_rulebook_v2 else raw_vlm_text,
             cad_findings,
-            total_cad_models=total_models,
-            use_vlm_commentary=use_vlm,
+            total_cad_models=self.total_cad_models,
+            use_vlm_commentary=use_vlm and not self.is_rulebook_v2,
+            vlm_only_findings=vlm_only,
+            vlm_note=vlm_note,
         )
+        fmt_ok, fmt_errs = validate_rulebook_compliance(final_report)
 
         return {
             "report": final_report,
             "overlay_img": cad_res["overlay_img"],
-            "telemetry_rows": cad_res["telemetry_rows"],
+            "telemetry_rows": telemetry_rows,
             "cad_findings": cad_findings,
             "near_misses": cad_res["near_misses"],
+            "vlm_raw_text": raw_vlm_text,
+            "vlm_findings": vlm_findings,
+            "format_ok": fmt_ok,
+            "format_errors": fmt_errs,
+            "warnings": warnings,
             "latency_seconds": round(time.perf_counter() - t0, 2),
             "mode": "audited",
         }
 
 
-def find_default_xray(search_dir: str = ".") -> str | None:
-    """Scans workspace for a sample frontal X-ray image (excluding caches/envs)."""
-    patterns = ("*.png", "*.jpg", "*.jpeg", "*.bmp")
-    found: list[str] = []
-    for pattern in patterns:
-        found.extend(glob.glob(os.path.join(search_dir, "**", pattern), recursive=True))
-    valid_images = sorted(
-        f for f in found
-        if ".venv" not in f and ".tmp" not in f and "ensemble_audit_outputs" not in f
-    )
-    return valid_images[0] if valid_images else None
+def find_default_xray(search_dir: str | os.PathLike[str] | None = None) -> str | None:
+    """Returns the bundled sample radiograph, or the first image found in `search_dir` (non-recursive)."""
+    if search_dir is None and DEFAULT_SAMPLE_XRAY.is_file():
+        return str(DEFAULT_SAMPLE_XRAY)
+    root = Path(search_dir) if search_dir else REPO_ROOT
+    for sub in (root, root / "samples", root / "images", root / "test_images"):
+        if sub.is_dir():
+            found = sorted(
+                f for f in sub.iterdir() if f.is_file() and f.suffix.lower() in VALID_IMAGE_EXTENSIONS
+            )
+            if found:
+                return str(found[0])
+    return None

@@ -15,20 +15,24 @@ Expert-audited v2.2 upgrades:
    `connector` at `lr=5e-5` (decoupled from LLM/ViT LoRA `lr=1e-4`).
 4. Native Tesla T4 `fp16` + `GradScaler` (only uses `bf16` on Ampere+ cc >= 8),
    cutting Kaggle Commit runtime from ~10 hours to ~2.5-3 hours.
-5. Honest Pure-Mode Validation Audit: Evaluates `mode == "pure"` studies separately
-   (no `cad_aligned` inflation) + `cad_reject` Normal-FP rejection audit.
+5. Honest Pure-Mode Validation Audit on the BEST checkpoint: exact per-label precision/recall
+   parsed from Sections 2-3 (`parse_report_findings`) + `cad_reject` false-alert rejection rate.
+6. Crash safety: unreadable images are skipped, `--save-every-steps` writes a rolling
+   `<output-dir>/last` adapter, and `metrics.json` is written next to the best adapter.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import math
 import os
 import random
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +46,13 @@ from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForImageTextToText, AutoProcessor, get_cosine_schedule_with_warmup
 
-from execution.build_rulebook_dataset import PATHOLOGY_ONTOLOGY, validate_rulebook_compliance
+from execution.build_rulebook_dataset import (  # noqa: E402
+    PATHOLOGY_ONTOLOGY,
+    canonicalize_label,
+    extract_cad_prompt_labels,
+    parse_report_findings,
+    validate_rulebook_compliance,
+)
 
 AUX_CLASSES: list[str] = sorted(PATHOLOGY_ONTOLOGY.keys()) + ["Normal"]
 AUX_CLASS_TO_IDX: dict[str, int] = {c: i for i, c in enumerate(AUX_CLASSES)}
@@ -190,6 +200,7 @@ class RulebookCXRDataset(Dataset):
         self.diag_weight = diag_weight
         self.decision_weight = decision_weight
         self.augment = augment
+        self._bad_indices: set[int] = set()
 
     def compute_aux_pos_weights(self, max_weight: float = 6.0) -> torch.Tensor:
         """Computes capped positive class weights so rare pathologies get strong visual recall gradients."""
@@ -205,9 +216,21 @@ class RulebookCXRDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        item = self.samples[idx]
+        # A single unreadable/corrupt image must never kill a multi-hour run: fall back to a neighbour.
+        for attempt in range(10):
+            j = (idx + attempt) % len(self.samples)
+            try:
+                return self._build_item(self.samples[j])
+            except (OSError, ValueError, KeyError) as exc:
+                if j not in self._bad_indices:
+                    self._bad_indices.add(j)
+                    print(f"[Dataset] Skipping sample {j} ({self.samples[j].get('image_path')}): {exc}", flush=True)
+        raise RuntimeError(f"10 consecutive unreadable samples starting at index {idx}; check the image cache.")
+
+    def _build_item(self, item: dict[str, Any]) -> dict[str, Any]:
         resample = getattr(Image, "Resampling", Image).BILINEAR
-        image = Image.open(item["image_path"]).convert("RGB")
+        with Image.open(item["image_path"]) as im:
+            image = im.convert("RGB")
         if self.augment:
             image = _augment_cxr_nonflip(image, self.image_size)
         elif image.size != (self.image_size, self.image_size):
@@ -385,6 +408,9 @@ def build_lora_model(
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=amp_dtype,
+            # The connector is trained full-rank (modules_to_save) and must stay a float module;
+            # a 4-bit Params4bit copy cannot receive gradients.
+            llm_int8_skip_modules=["connector", "lm_head"],
         )
         load_kwargs["device_map"] = {"": 0}
         model = _load_base_model(base_model_id, load_kwargs, dtype=None)
@@ -627,6 +653,36 @@ def compute_validation_metrics(
     }
 
 
+def _report_label_metrics(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Micro precision/recall/F1 + normal/abnormal rates from [{'gt': set, 'pred': set}]."""
+    tp = fp = fn = 0
+    abn_total = abn_hit = abn_normal_bias = 0
+    norm_total = norm_ok = 0
+    for r in rows:
+        gt, pred = r["gt"], r["pred"]
+        tp += len(gt & pred)
+        fp += len(pred - gt)
+        fn += len(gt - pred)
+        if gt:
+            abn_total += 1
+            abn_hit += bool(gt & pred)
+            abn_normal_bias += not pred
+        else:
+            norm_total += 1
+            norm_ok += not pred
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+    return {
+        "label_precision": precision,
+        "label_recall": recall,
+        "label_f1": f1,
+        "abnormal_sensitivity": (abn_hit / abn_total) if abn_total else float("nan"),
+        "abnormal_normal_bias": (abn_normal_bias / abn_total) if abn_total else float("nan"),
+        "normal_specificity": (norm_ok / norm_total) if norm_total else float("nan"),
+    }
+
+
 @torch.no_grad()
 def evaluate_validation_compliance(
     model: Any,
@@ -637,7 +693,12 @@ def evaluate_validation_compliance(
     image_size: int = 512,
     max_eval: int = 30,
 ) -> dict[str, float]:
-    """Audits PURE-MODE unseen validation studies separately (no cad_aligned inflation)."""
+    """
+    Generation audit on unseen validation studies:
+      - PURE mode (image only): 5-rule format compliance + exact label precision/recall parsed from
+        Sections 2-3 (no lenient keyword matching), abnormal sensitivity, normal-bias, normal specificity.
+      - CAD_REJECT mode: rate at which the injected false CAD alert is NOT echoed in Sections 2-3.
+    """
     model.eval()
     if hasattr(model, "config"):
         model.config.use_cache = True
@@ -646,64 +707,77 @@ def evaluate_validation_compliance(
     with open(val_jsonl, encoding="utf-8") as f:
         all_rows = [json.loads(line) for line in f if line.strip()]
     pure_rows = [r for r in all_rows if r.get("mode") == "pure"][:max_eval]
-    rows = pure_rows if pure_rows else all_rows[:max_eval]
+    reject_rows = [r for r in all_rows if r.get("mode") == "cad_reject"][: max(1, max_eval // 2)]
+    if not pure_rows and not reject_rows:
+        pure_rows = all_rows[:max_eval]
 
-    total = 0
-    compliant = 0
-    abn_hits = 0
-    abn_total = 0
-    normal_bias = 0
-    norm_hits = 0
-    norm_total = 0
-
-    normal_re = re.compile(r"\bno acute (?:cardiopulmonary|thoracic|pulmonary)\b|\bnormal chest radiograph\b")
     resample = getattr(Image, "Resampling", Image).BILINEAR
 
-    for row in rows:
-        img = Image.open(row["image_path"]).convert("RGB").resize((image_size, image_size), resample)
+    def _generate(row: dict[str, Any]) -> str:
+        with Image.open(row["image_path"]) as im:
+            img = im.convert("RGB").resize((image_size, image_size), resample)
         prompt = processor.apply_chat_template(row["messages"][:-1], add_generation_prompt=True, tokenize=False)
         inputs = processor(text=[prompt], images=[[img]], return_tensors="pt")
         inputs = {k: v.to(device=device) for k, v in inputs.items()}
         in_len = inputs["input_ids"].shape[1]
-
         with _autocast_ctx(device, amp_dtype):
-            out_ids = model.generate(
-                **inputs,
-                max_new_tokens=384,
-                do_sample=False,
-                repetition_penalty=1.08,
-            )
-        pred = processor.decode(out_ids[0][in_len:], skip_special_tokens=True).strip()
+            out_ids = model.generate(**inputs, max_new_tokens=512, do_sample=False, repetition_penalty=1.08)
+        return processor.decode(out_ids[0][in_len:], skip_special_tokens=True).strip()
 
-        total += 1
-        ok, _ = validate_rulebook_compliance(pred)
-        if ok:
-            compliant += 1
+    def _gt(row: dict[str, Any]) -> set[str]:
+        return {c for c in (canonicalize_label(lbl) for lbl in row.get("labels") or []) if c}
 
-        pred_low = pred.lower()
-        gt_labels = [lbl.lower() for lbl in row.get("labels", []) if lbl.lower() != "normal"]
-        if gt_labels:
-            abn_total += 1
-            hit = any(re.search(rf"\b{re.escape(lbl.split()[0])}", pred_low) for lbl in gt_labels)
-            if hit:
-                abn_hits += 1
-            elif normal_re.search(pred_low):
-                normal_bias += 1
-        else:
-            norm_total += 1
-            if normal_re.search(pred_low):
-                norm_hits += 1
+    compliant = 0
+    label_rows: list[dict[str, Any]] = []
+    for row in pure_rows:
+        try:
+            pred_txt = _generate(row)
+        except OSError as exc:
+            print(f"[Audit] Skipping {row.get('image_path')}: {exc}")
+            continue
+        compliant += validate_rulebook_compliance(pred_txt)[0]
+        label_rows.append({"gt": _gt(row), "pred": set(parse_report_findings(pred_txt))})
+
+    rejected = reject_total = 0
+    for row in reject_rows:
+        user_text = " ".join(
+            c.get("text", "") for c in row["messages"][1]["content"] if isinstance(c, dict)
+        )
+        fake = set(extract_cad_prompt_labels(user_text)) - _gt(row)
+        if not fake:
+            continue
+        try:
+            pred_txt = _generate(row)
+        except OSError:
+            continue
+        reject_total += 1
+        rejected += not (fake & set(parse_report_findings(pred_txt)))
 
     if hasattr(model, "config"):
         model.config.use_cache = False
 
-    return {
-        "pure_eval_samples": float(total),
-        "pure_rulebook_compliance": (compliant / total) if total else 0.0,
-        "pure_abnormal_sensitivity": (abn_hits / abn_total) if abn_total else 1.0,
-        "pure_abnormal_normal_bias": (normal_bias / abn_total) if abn_total else 0.0,
-        "pure_normal_specificity": (norm_hits / norm_total) if norm_total else 1.0,
+    metrics: dict[str, float] = {
+        "pure_eval_samples": float(len(label_rows)),
+        "pure_rulebook_compliance": (compliant / len(label_rows)) if label_rows else 0.0,
     }
+    metrics.update({f"pure_{k}": v for k, v in _report_label_metrics(label_rows).items()})
+    metrics["cad_reject_samples"] = float(reject_total)
+    metrics["cad_false_alert_rejection"] = (rejected / reject_total) if reject_total else float("nan")
+    return metrics
+
+
+def _reload_best_adapter(model: Any, best_dir: Path) -> bool:
+    """Loads the best saved adapter weights back into the live PEFT model (for the final audit)."""
+    try:
+        from peft import set_peft_model_state_dict
+        from peft.utils import load_peft_weights
+
+        weights = load_peft_weights(str(best_dir), device="cpu")
+        set_peft_model_state_dict(model, weights)
+        return True
+    except Exception as exc:
+        print(f"[Trainer] Could not reload best adapter from {best_dir} ({exc}); auditing final weights instead.")
+        return False
 
 
 def save_adapter_bundle(
@@ -754,7 +828,14 @@ def main() -> None:
     parser.add_argument("--adapt-vision", action="store_true", help="Adapt SigLIP attention + MLP and modality connector.")
     parser.add_argument("--no-augment", action="store_true", help="Disable non-flip training image augmentation.")
     parser.add_argument("--dry-run-steps", type=int, default=0, help="Stop after N optimizer steps for smoke testing.")
+    parser.add_argument("--save-every-steps", type=int, default=0, help="Also save a rolling '<output-dir>/last' adapter every N optimizer steps (crash safety).")
+    parser.add_argument("--eval-samples", type=int, default=30, help="Number of pure-mode val studies generated in the final audit.")
     args = parser.parse_args()
+
+    for flag in ("train_jsonl", "val_jsonl"):
+        path = getattr(args, flag)
+        if not os.path.isfile(path):
+            parser.error(f"--{flag.replace('_', '-')} not found: {path}")
 
     set_seed(args.seed)
 
@@ -804,13 +885,14 @@ def main() -> None:
     )
     verify_loss_masking(train_ds, processor)
 
+    collate_fn = functools.partial(collate_single_or_padded, pad_token_id=pad_id)  # picklable for num_workers > 0
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
         pin_memory=(device == "cuda"),
-        collate_fn=lambda b: collate_single_or_padded(b, pad_id),
+        collate_fn=collate_fn,
     )
     val_loader = DataLoader(
         val_ds,
@@ -818,8 +900,10 @@ def main() -> None:
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=(device == "cuda"),
-        collate_fn=lambda b: collate_single_or_padded(b, pad_id),
+        collate_fn=collate_fn,
     )
+    if len(val_ds) == 0:
+        raise RuntimeError(f"Validation set is empty: {args.val_jsonl}")
 
     model = build_lora_model(
         args.base_model,
@@ -872,7 +956,9 @@ def main() -> None:
 
     out_dir = Path(args.output_dir)
     best_diag_val = float("inf")
+    best_saved = False
     opt_steps = 0
+    train_start = time.perf_counter()
 
     model.train()
     if aux_head is not None:
@@ -886,10 +972,12 @@ def main() -> None:
         accum_count = 0
         num_batches = len(train_loader)
 
+        window_size = max(1, args.grad_accum)
         for step, batch in enumerate(train_loader, start=1):
             batch = {k: v.to(device=device, non_blocking=(device == "cuda")) for k, v in batch.items()}
-            remaining = num_batches - (step - 1)
-            window_size = min(args.grad_accum, remaining) if accum_count == 0 else window_size  # noqa: F821
+            if accum_count == 0:
+                # The last accumulation window of an epoch may be shorter; normalize by its true size.
+                window_size = max(1, min(args.grad_accum, num_batches - (step - 1)))
 
             with _autocast_ctx(device, amp_dtype):
                 raw_loss, diag_loss, aux_loss, _ = compute_multitask_loss(
@@ -936,13 +1024,23 @@ def main() -> None:
                 avg_diag = running_diag / max(1, accum_count)
                 avg_aux = running_aux / max(1, accum_count)
                 if opt_steps == 1 or opt_steps % 10 == 0 or args.dry_run_steps > 0:
+                    elapsed = time.perf_counter() - train_start
+                    eta_min = (elapsed / opt_steps) * max(0, total_steps - opt_steps) / 60.0
                     print(
                         f"[Epoch {epoch + 1}/{args.epochs} | Step {opt_steps}/{total_steps}] "
                         f"loss={avg_loss:.4f} diag={avg_diag:.4f} aux_bce={avg_aux:.4f} "
-                        f"grad_norm={float(grad_norm):.2f} lr={scheduler.get_last_lr()[0]:.2e}"
+                        f"grad_norm={float(grad_norm):.2f} lr={scheduler.get_last_lr()[0]:.2e} "
+                        f"| {elapsed / 60.0:.1f} min elapsed, ~{eta_min:.0f} min left",
+                        flush=True,
                     )
                 running_loss = running_diag = running_aux = 0.0
                 accum_count = 0
+
+                if args.save_every_steps > 0 and opt_steps % args.save_every_steps == 0:
+                    save_adapter_bundle(
+                        model, processor, out_dir / "last", args.adapt_vision, args.image_size,
+                        {"epoch": epoch + 1, "opt_step": opt_steps, "checkpoint": "rolling"},
+                    )
 
                 if args.dry_run_steps > 0 and opt_steps >= args.dry_run_steps:
                     break
@@ -966,7 +1064,8 @@ def main() -> None:
         print(
             f"[Epoch {epoch + 1}/{args.epochs}] val_loss={val_m['val_loss']:.4f} | "
             f"diag_val={val_m['diag_val_loss']:.4f} (best={best_diag_val:.4f}) | "
-            f"aux_val={val_m['aux_val_loss']:.4f} | aux_macro_f1={val_m['aux_macro_f1']:.3f}"
+            f"aux_val={val_m['aux_val_loss']:.4f} | aux_macro_f1={val_m['aux_macro_f1']:.3f}",
+            flush=True,
         )
 
         if val_m["diag_val_loss"] < best_diag_val:
@@ -985,11 +1084,20 @@ def main() -> None:
                     "aux_loss_weight": args.aux_loss_weight,
                 },
             )
-            print(f"[Trainer] New best checkpoint saved to {out_dir} (epoch {epoch + 1}, diag_val={best_diag_val:.4f})")
+            best_saved = True
+            print(f"[Trainer] New best checkpoint saved to {out_dir} (epoch {epoch + 1}, diag_val={best_diag_val:.4f})", flush=True)
 
     # Remove training hook cleanly before running generation audit
     if vis_hook is not None:
         vis_hook.remove()
+
+    if not best_saved and args.dry_run_steps <= 0:
+        # Every epoch produced a non-finite val loss: still leave a usable adapter behind.
+        save_adapter_bundle(model, processor, out_dir, args.adapt_vision, args.image_size, {"best_epoch": None})
+        print(f"[Trainer] WARNING: no finite validation loss was ever recorded; saved final weights to {out_dir}")
+    elif best_saved:
+        if _reload_best_adapter(model, out_dir):
+            print(f"[Trainer] Reloaded best checkpoint from {out_dir} for the final audit.")
 
     metrics = evaluate_validation_compliance(
         model,
@@ -998,9 +1106,15 @@ def main() -> None:
         device=device,
         amp_dtype=amp_dtype,
         image_size=args.image_size,
-        max_eval=2 if args.dry_run_steps > 0 else 30,
+        max_eval=2 if args.dry_run_steps > 0 else args.eval_samples,
     )
-    print(f"[Trainer] Pure-Mode Validation Audit Metrics: {metrics}")
+    print("[Trainer] Validation generation audit (best checkpoint):")
+    for key, val in metrics.items():
+        print(f"    {key:<34} {val:.3f}" if isinstance(val, float) else f"    {key:<34} {val}")
+    if out_dir.is_dir():
+        with open(out_dir / "metrics.json", "w", encoding="utf-8") as mf:
+            json.dump({k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in metrics.items()}, mf, indent=2)
+        print(f"[Trainer] Wrote {out_dir / 'metrics.json'}")
 
 
 if __name__ == "__main__":

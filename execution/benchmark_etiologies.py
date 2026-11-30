@@ -28,10 +28,11 @@ from typing import Any
 from PIL import Image
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from execution.analyze_xray import ChestXRayPipeline, _CLAUSE_SPLIT_RE, _NEGATION_RE
+from execution.analyze_xray import ChestXRayPipeline, _CLAUSE_SPLIT_RE, _NEGATION_RE  # noqa: E402
+from execution.imaging import load_xray_image  # noqa: E402
 from execution.build_rulebook_dataset import (
     PATHOLOGY_ONTOLOGY,
-    _build_cad_prompt,
+    build_cad_prompt,
     validate_rulebook_compliance,
 )
 
@@ -166,10 +167,10 @@ def run_authenticator_fp_check(
 
     meta = PATHOLOGY_ONTOLOGY[chosen_canon]
     fake_cad_summary = f"{meta['clinical_name']} at {chosen_zone}"
-    prompt = _build_cad_prompt(fake_cad_summary)
+    prompt = build_cad_prompt(fake_cad_summary)
 
-    # Use 384 tokens so the full 3-section report + refutation is never truncated
-    report = pipeline._generate_vlm_text(img, prompt, max_new_tokens=384)
+    # Use 512 tokens so the full 3-section report + refutation is never truncated
+    report = pipeline._generate_vlm_text(img, prompt, max_new_tokens=512)
     conclusion = _extract_localization_and_impression(report)
     echoed_fake = matches_etiology(conclusion, chosen_canon.lower())
 
@@ -293,7 +294,11 @@ def main() -> None:
     per_class_hits: dict[str, list[bool]] = defaultdict(list)
 
     for idx, item in enumerate(manifest, start=1):
-        img = Image.open(item["image_path"])
+        try:
+            img = load_xray_image(item["image_path"])
+        except Exception as exc:
+            print(f"[{idx}/{len(manifest)}] SKIPPED {item['image_path']} ({exc})")
+            continue
         gt_buckets = item["gt_buckets"]
         is_normal = gt_buckets == ["normal"]
 
@@ -319,7 +324,7 @@ def main() -> None:
         aud_txt: str | None = None
 
         if not args.skip_cad:
-            aud_res = pipeline.analyze(img, sensitivity_mode="Balanced Clinical", use_vlm=True, mode="audited")
+            aud_res = pipeline.analyze(img, sensitivity_mode="balanced", use_vlm=True, mode="audited")
             aud_txt = aud_res["report"]
             aud_hit = (
                 matches_etiology(aud_txt, "normal")

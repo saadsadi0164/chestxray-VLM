@@ -35,7 +35,30 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from execution.analyze_xray import SYSTEM_RULEBOOK
+from execution.imaging import image_size_from_header, load_xray_image, normalize_cxr_to_rgb  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# =====================================================================
+# 0. PROMPTS (single source of truth for training AND inference)
+# =====================================================================
+# WARNING: any change to these strings invalidates already-trained v2 adapters.
+SYSTEM_RULEBOOK = (
+    "You are an expert diagnostic chest X-ray AI radiologist following the 5-Rule Clinical Rulebook:\n"
+    "1. Systematic Search: Evaluate airways, lungs/pleura, mediastinum, heart, and bones.\n"
+    "2. Observation Before Etiology: Describe physical visual findings FIRST before stating the diagnosis.\n"
+    "3. Spatial Grounding: Include the exact anatomical location for every positive finding.\n"
+    "4. Explicit Negatives: State the absence of unmentioned critical acute pathologies "
+    "(pneumothorax, pleural effusion, focal consolidation, pulmonary edema).\n"
+    "5. Uncertainty Calibration: Use calibrated diagnostic phrasing when findings are mild or overlapping.\n\n"
+    "Format the report in these exact 3 sections:\n"
+    "1. Systematic Visual Findings\n"
+    "2. Spatial Localization\n"
+    "3. Clinical Impression"
+)
+PURE_USER_PROMPT = "Analyze this chest X-ray step-by-step according to the 5-Rule Clinical Rulebook."
+NO_CAD_FINDINGS_SUMMARY = "No acute cardiopulmonary pathology detected above Dual-Gate threshold"
+MAX_CAD_PROMPT_FINDINGS = 4
 
 # =====================================================================
 # 1. UNIFIED THORACIC PATHOLOGY & OBSERVATION ONTOLOGY (25 ETIOLOGIES)
@@ -510,6 +533,81 @@ def validate_rulebook_compliance(report: str) -> tuple[bool, list[str]]:
     return (len(errors) == 0), errors
 
 
+_SECTION_HEADERS = {
+    "findings": "1. Systematic Visual Findings:",
+    "localization": "2. Spatial Localization:",
+    "impression": "3. Clinical Impression:",
+}
+_CAD_REFUTATION_RE = re.compile(r"cad (?:additionally )?flagged suspected [^.]*\.?", flags=re.IGNORECASE)
+_RULE4_NEGATIVE_RE = re.compile(r"no radiographic evidence of [^.]*\.?", flags=re.IGNORECASE)
+
+# Clinical names sorted longest-first so a longer name is consumed before any shorter overlap.
+_CLINICAL_NAME_TO_CANON: list[tuple[str, str]] = sorted(
+    ((meta["clinical_name"].lower(), canon) for canon, meta in PATHOLOGY_ONTOLOGY.items()),
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+
+
+def split_report_sections(report: str) -> dict[str, str]:
+    """Splits a 3-section rulebook report into {'findings', 'localization', 'impression'} (missing -> '')."""
+    out = {key: "" for key in _SECTION_HEADERS}
+    positions = sorted(
+        (report.find(header), key, header) for key, header in _SECTION_HEADERS.items() if report.find(header) != -1
+    )
+    for i, (pos, key, header) in enumerate(positions):
+        end = positions[i + 1][0] if i + 1 < len(positions) else len(report)
+        out[key] = report[pos + len(header):end].strip()
+    return out
+
+
+def clinical_names_to_labels(text: str) -> list[str]:
+    """Returns canonical labels whose exact ontology clinical_name appears in `text` (in order of appearance)."""
+    low = text.lower()
+    hits: list[tuple[int, str]] = []
+    for name, canon in _CLINICAL_NAME_TO_CANON:
+        idx = low.find(name)
+        if idx != -1:
+            hits.append((idx, canon))
+            low = low.replace(name, " " * len(name))
+    return [canon for _, canon in sorted(hits)]
+
+
+def parse_report_findings(report: str) -> dict[str, str | None]:
+    """
+    Extracts the findings a rulebook report ASSERTS, as {canonical_label: zone_or_None}.
+
+    Only Section 2 (Localization) and Section 3 (Impression) are read, because Section 1 also
+    contains Rule-4 negatives and CAD refutations ("CAD flagged suspected X ...; however ...").
+    If the sections are missing (malformed generation), the whole text is used with those
+    negative/refutation phrases stripped first.
+    """
+    sections = split_report_sections(report)
+    loc_text, imp_text = sections["localization"], sections["impression"]
+    if not loc_text and not imp_text:
+        cleaned = _RULE4_NEGATIVE_RE.sub(" ", _CAD_REFUTATION_RE.sub(" ", report))
+        return {canon: None for canon in clinical_names_to_labels(cleaned)}
+
+    found: dict[str, str | None] = {}
+    for entry in re.split(r";|\n", loc_text):
+        name, sep, zone = entry.partition(":")
+        if not sep:
+            continue
+        for canon in clinical_names_to_labels(name):
+            found.setdefault(canon, zone.strip().rstrip(".") or None)
+    for canon in clinical_names_to_labels(imp_text):
+        found.setdefault(canon, None)
+    return found
+
+
+def extract_cad_prompt_labels(user_text: str) -> list[str]:
+    """Recovers the canonical labels named in a 'Candidate Ensemble CAD findings: ...' prompt."""
+    match = re.search(r"Candidate Ensemble CAD findings:\s*(.+?)\.\n", user_text, flags=re.DOTALL)
+    if not match:
+        return []
+    return clinical_names_to_labels(match.group(1))
+
+
 # =====================================================================
 # 4. DISK-SAFE STREAMING DATASET LOADERS
 # =====================================================================
@@ -530,41 +628,13 @@ CHESTX_DET_ID2LABEL: dict[int, str] = {
 }
 
 
-def normalize_cxr_to_rgb(pil_img: Any, image_size: int = 512) -> Any:
-    """
-    Uniform 1st-99th percentile grayscale contrast normalization across ALL datasets
-    (8-bit, 16-bit, RGBA, L) and local v2.2 inference so the VLM cannot exploit
-    dataset-specific intensity histograms as shortcuts. Pillow 13 safe.
-    """
-    import numpy as np
-    from PIL import Image
-
-    arr = np.asarray(pil_img)
-    if arr.ndim == 3:
-        arr_f = arr[..., :3].astype(np.float32).mean(axis=-1)
-    else:
-        arr_f = arr.astype(np.float32)
-
-    p1, p99 = np.percentile(arr_f, [1.0, 99.0])
-    if p99 > p1:
-        arr_f = np.clip((arr_f - p1) / (p99 - p1), 0.0, 1.0) * 255.0
-    elif float(arr_f.max()) > float(arr_f.min()):
-        arr_f = (arr_f - float(arr_f.min())) / (float(arr_f.max()) - float(arr_f.min())) * 255.0
-    else:
-        arr_f = np.zeros_like(arr_f)
-
-    rgb = Image.fromarray(arr_f.astype(np.uint8)).convert("RGB")
-    resample = getattr(Image, "Resampling", Image).BILINEAR
-    if rgb.size != (image_size, image_size):
-        rgb = rgb.resize((image_size, image_size), resample)
-    return rgb
-
-
 def _save_resized_image(pil_img: Any, out_path: Path, image_size: int = 512) -> str:
-    """Saves a uniformly normalized 512x512 RGB JPEG (~40 KB)."""
+    """Saves a uniformly normalized 512x512 RGB JPEG (~40 KB). Atomic, so a killed run never leaves a truncated file."""
     if not out_path.exists():
         rgb = normalize_cxr_to_rgb(pil_img, image_size=image_size)
-        rgb.save(out_path, format="JPEG", quality=95)
+        tmp_path = out_path.with_name(out_path.name + ".part")
+        rgb.save(tmp_path, format="JPEG", quality=95)
+        os.replace(tmp_path, out_path)
     return str(out_path)
 
 
@@ -1104,17 +1174,68 @@ def load_siim_pneumo_hf(
     return records
 
 
-def load_vindr_csv(csv_path: str, image_dir: str, max_samples: int | None = None) -> list[dict[str, Any]]:
-    """Loads VinDr-CXR train.csv annotations (aggregated by image_id with bounding boxes)."""
+def _zone_for_box(bbox: Any, canon: str, img_size: tuple[int, int] | None) -> str:
+    """
+    Grounds a box that may be normalized ([0,1]) or in pixels. Pixel boxes need the real image
+    size; if it is unknown or the box does not fit inside it (e.g. boxes in original DICOM
+    coordinates but a resized PNG on disk), fall back to the class default zone instead of
+    guessing a wrong side.
+    """
+    if not bbox or len(bbox) != 4:
+        return PATHOLOGY_ONTOLOGY[canon]["default_zone"]
+    coords = [float(v) for v in bbox]
+    if max(coords) <= 1.5:
+        return bbox_to_anatomical_zone(coords, canon)
+    if not img_size:
+        return PATHOLOGY_ONTOLOGY[canon]["default_zone"]
+    w, h = img_size
+    if coords[2] > w * 1.02 or coords[3] > h * 1.02:
+        return PATHOLOGY_ONTOLOGY[canon]["default_zone"]
+    return bbox_to_anatomical_zone(coords, canon, img_w=w, img_h=h)
+
+
+def _cache_local_image(
+    src_path: str | Path,
+    img_cache_dir: str | None,
+    subdir: str,
+    image_size: int,
+) -> str | None:
+    """Normalizes a local image into the shared cache (same pipeline as streamed datasets)."""
+    if not img_cache_dir:
+        return str(src_path)
+    out_dir = Path(img_cache_dir) / subdir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{Path(src_path).stem}.jpg"
+    if out_path.exists():
+        return str(out_path)
+    try:
+        return _save_resized_image(load_xray_image(src_path), out_path, image_size)
+    except Exception as exc:
+        print(f"  [Warning] Skipping unreadable image {src_path}: {exc}", flush=True)
+        return None
+
+
+def load_vindr_csv(
+    csv_path: str,
+    image_dir: str,
+    max_samples: int | None = None,
+    img_cache_dir: str | None = "./.tmp/training_images",
+    image_size: int = 512,
+) -> list[dict[str, Any]]:
+    """
+    Loads VinDr-CXR train.csv annotations (aggregated by image_id; one row per radiologist box).
+    Pixel boxes are grounded with the real image size and images are normalized like every other source.
+    """
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     with open(csv_path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             img_id = row["image_id"]
-            class_name = row.get("class_name", "")
-            canon = canonicalize_label(class_name)
+            canon = canonicalize_label(row.get("class_name", ""))
             if canon and row.get("x_min"):
                 box = [float(row["x_min"]), float(row["y_min"]), float(row["x_max"]), float(row["y_max"])]
                 grouped[img_id].append({"label": canon, "bbox": box})
+            elif canon:
+                grouped[img_id].append({"label": canon, "bbox": None})
             else:
                 grouped.setdefault(img_id, [])
 
@@ -1122,26 +1243,40 @@ def load_vindr_csv(csv_path: str, image_dir: str, max_samples: int | None = None
     for img_id, raw_items in grouped.items():
         if max_samples and len(records) >= max_samples:
             break
-        img_path = Path(image_dir) / f"{img_id}.png"
-        if not img_path.exists():
-            img_path = Path(image_dir) / f"{img_id}.jpg"
-        if not img_path.exists():
+        img_path = next(
+            (Path(image_dir) / f"{img_id}{ext}" for ext in (".png", ".jpg", ".jpeg")
+             if (Path(image_dir) / f"{img_id}{ext}").exists()),
+            None,
+        )
+        if img_path is None:
             continue
+        img_size = image_size_from_header(img_path)
         findings = [
-            {"label": it["label"], "zone": bbox_to_anatomical_zone(it["bbox"], it["label"])}
+            {"label": it["label"], "zone": _zone_for_box(it["bbox"], it["label"], img_size)}
             for it in raw_items
         ]
+        cached = _cache_local_image(img_path, img_cache_dir, "vindr", image_size)
+        if cached is None:
+            continue
         records.append({
             "source": "VinDr-CXR",
             "group_id": f"vindr_{img_id}",
-            "image_path": str(img_path),
+            "image_path": cached,
             "findings": findings,
         })
+        if len(records) % 500 == 0:
+            print(f"  [VinDr-CXR] {len(records)} cached...", flush=True)
+    print(f"[Loader] VinDr-CXR: loaded {len(records)} studies", flush=True)
     return records
 
 
-def load_generic_jsonl(jsonl_path: str) -> list[dict[str, Any]]:
-    """Loads custom JSONL annotations: {image_path, findings: [{label, bbox?, zone?}]}."""
+def load_generic_jsonl(
+    jsonl_path: str,
+    img_cache_dir: str | None = "./.tmp/training_images",
+    image_size: int = 512,
+) -> list[dict[str, Any]]:
+    """Loads custom JSONL annotations: {image_path, findings: [{label, bbox?, zone?}], group_id?, note?}."""
+    base_dir = Path(jsonl_path).resolve().parent
     records: list[dict[str, Any]] = []
     with open(jsonl_path, encoding="utf-8") as f:
         for idx, line in enumerate(f):
@@ -1149,20 +1284,35 @@ def load_generic_jsonl(jsonl_path: str) -> list[dict[str, Any]]:
             if not line:
                 continue
             item = json.loads(line)
+            img_path = Path(item["image_path"])
+            if not img_path.is_absolute() and not img_path.exists():
+                img_path = base_dir / img_path
+            if not img_path.exists():
+                print(f"  [Warning] custom JSONL line {idx + 1}: image not found ({item['image_path']})", flush=True)
+                continue
+            img_size = None
             norm_findings = []
             for f_item in item.get("findings", []):
-                canon = canonicalize_label(f_item["label"])
+                canon = canonicalize_label(str(f_item.get("label", "")))
                 if not canon:
                     continue
-                zone = f_item.get("zone") or bbox_to_anatomical_zone(f_item.get("bbox"), canon)
+                zone = f_item.get("zone")
+                if not zone:
+                    if img_size is None:
+                        img_size = image_size_from_header(img_path)
+                    zone = _zone_for_box(f_item.get("bbox"), canon, img_size)
                 norm_findings.append({"label": canon, "zone": zone})
+            cached = _cache_local_image(img_path, img_cache_dir, "custom", image_size)
+            if cached is None:
+                continue
             records.append({
                 "source": item.get("source", "custom"),
                 "group_id": item.get("group_id") or f"custom_{idx:06d}",
-                "image_path": item["image_path"],
+                "image_path": cached,
                 "findings": norm_findings,
                 "note": item.get("note"),
             })
+    print(f"[Loader] Custom JSONL: loaded {len(records)} studies", flush=True)
     return records
 
 
@@ -1242,13 +1392,34 @@ def balance_records_against_normal_bias(
     return combined
 
 
-def _build_cad_prompt(cad_summary: str) -> str:
-    """Shared CAD prompt template used identically in Mode 2 (confirm) and Mode 3 (reject)."""
+def build_cad_prompt(cad_summary: str) -> str:
+    """Shared CAD prompt template used identically in Mode 2 (confirm), Mode 3 (reject) and live inference."""
     return (
         f"Candidate Ensemble CAD findings: {cad_summary}.\n"
         "Authenticate these CAD alerts against the radiograph and analyze this chest X-ray "
         "step-by-step according to the 5-Rule Clinical Rulebook."
     )
+
+
+_build_cad_prompt = build_cad_prompt  # backward-compatible alias
+
+
+def format_cad_summary(findings: list[dict[str, Any]]) -> str:
+    """
+    Formats [{label, zone}] exactly the way training prompts do:
+    '<ontology clinical_name> at <lower-case zone>; ...' (max 4 items).
+    """
+    items: list[str] = []
+    for f in findings:
+        canon = canonicalize_label(str(f.get("label", "")))
+        if not canon:
+            continue
+        zone = str(f.get("zone") or PATHOLOGY_ONTOLOGY[canon]["default_zone"])
+        zone = zone[:1].lower() + zone[1:]
+        items.append(f"{PATHOLOGY_ONTOLOGY[canon]['clinical_name']} at {zone}")
+        if len(items) >= MAX_CAD_PROMPT_FINDINGS:
+            break
+    return "; ".join(items) if items else NO_CAD_FINDINGS_SUMMARY
 
 
 def _sample_weighted_distractors(
@@ -1347,21 +1518,21 @@ def format_vlm_chat_sample(
     rejection_subtype: str | None = None
 
     if effective_mode == "pure":
-        user_text = "Analyze this chest X-ray step-by-step according to the 5-Rule Clinical Rulebook."
+        user_text = PURE_USER_PROMPT
     elif effective_mode == "cad_aligned":
         if not record["findings"]:
-            cad_summary = "No acute cardiopulmonary pathology detected above Dual-Gate threshold"
+            cad_summary = NO_CAD_FINDINGS_SUMMARY
         else:
             cad_summary = "; ".join(
                 f"{PATHOLOGY_ONTOLOGY[f['label']]['clinical_name']} at {f['zone']}"
-                for f in record["findings"][:4]
+                for f in record["findings"][:MAX_CAD_PROMPT_FINDINGS]
             )
-        user_text = _build_cad_prompt(cad_summary)
+        user_text = build_cad_prompt(cad_summary)
     elif effective_mode == "cad_reject":
         cad_summary, rejected_notes, rejection_subtype = _build_mode3_rejection_payload(
             record, local_rng, class_weights=class_weights
         )
-        user_text = _build_cad_prompt(cad_summary)
+        user_text = build_cad_prompt(cad_summary)
     else:
         raise ValueError(f"Unsupported mode: {effective_mode}")
 
@@ -1510,7 +1681,7 @@ def main() -> None:
 
     records: list[dict[str, Any]] = []
     if args.smoke_sample:
-        sample_img = "./1002_IM-0004-1001.dcm.png"
+        sample_img = str(REPO_ROOT / "1002_IM-0004-1001.dcm.png")
         if not os.path.exists(sample_img):
             raise FileNotFoundError(f"Smoke test image missing: {sample_img}")
         records = [
@@ -1548,9 +1719,19 @@ def main() -> None:
                 image_size=args.image_size,
             ))
         if args.vindr_csv and args.vindr_images:
-            records.extend(load_vindr_csv(args.vindr_csv, args.vindr_images, max_samples=args.max_per_source))
+            records.extend(load_vindr_csv(
+                args.vindr_csv,
+                args.vindr_images,
+                max_samples=args.max_per_source,
+                img_cache_dir=args.img_cache_dir,
+                image_size=args.image_size,
+            ))
+        elif args.vindr_csv or args.vindr_images:
+            parser.error("--vindr-csv and --vindr-images must be passed together.")
         if args.custom_jsonl:
-            records.extend(load_generic_jsonl(args.custom_jsonl))
+            records.extend(load_generic_jsonl(
+                args.custom_jsonl, img_cache_dir=args.img_cache_dir, image_size=args.image_size
+            ))
 
     if not records:
         print("No dataset inputs provided. Pass --chestx-det, --padchest-gr, --chexpert-hf, --siim-pneumo, or --smoke-sample.")

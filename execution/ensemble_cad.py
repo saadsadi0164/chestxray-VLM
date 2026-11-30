@@ -12,6 +12,7 @@ Single source of truth for:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,11 @@ import torch.nn.functional as F
 import torchxrayvision as xrv
 from PIL import Image
 from skimage import exposure
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from execution.imaging import VALID_IMAGE_EXTENSIONS, to_grayscale_float32  # noqa: E402,F401
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # =====================================================================
 # 1. DUAL-GATE CLINICAL CALIBRATION & TERMINOLOGY TABLE
@@ -121,7 +127,29 @@ CLASS_CALIBRATION_GATES: dict[str, dict[str, Any]] = {
 MEDIASTINAL_LABELS = {"Cardiomegaly", "Enlarged Cardiomediastinum", "Hernia"}
 DIFFUSE_BILATERAL_LABELS = {"Edema", "Emphysema"}
 LOCALIZED_FINE_LABELS = {"Pneumothorax", "Nodule", "Mass", "Fracture", "Lung Lesion"}
-VALID_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+MAX_REPORTED_FINDINGS = 6
+
+# Operating-point offsets subtracted from every Dual-Gate threshold (positive = more sensitive).
+SENSITIVITY_OFFSETS: dict[str, float] = {
+    "sensitive": 0.04,
+    "balanced": 0.0,
+    "specific": -0.05,
+}
+
+
+def resolve_sensitivity_offset(mode: str | float | None) -> float:
+    """Accepts 'sensitive'/'balanced'/'specific', UI labels like 'High Sensitivity (...)', or a float."""
+    if mode is None:
+        return 0.0
+    if isinstance(mode, (int, float)):
+        return float(mode)
+    m = str(mode).strip().lower()
+    if "sensitiv" in m:
+        return SENSITIVITY_OFFSETS["sensitive"]
+    if "specific" in m:
+        return SENSITIVITY_OFFSETS["specific"]
+    return SENSITIVITY_OFFSETS["balanced"]
+
 
 DENSENET_SPECS = [
     ("all_224", "densenet121-res224-all", 1.00),
@@ -151,7 +179,7 @@ def _resolve_xrv_cache_dir(weight_id: str) -> str | None:
     """
     url = xrv.models.model_urls.get(weight_id, {}).get("url", "")
     filename = os.path.basename(url) if url else ""
-    local_dir = Path("./.tmp/torchxrayvision/models_data")
+    local_dir = REPO_ROOT / ".tmp" / "torchxrayvision" / "models_data"
     default_dir = Path.home() / ".torchxrayvision" / "models_data"
 
     if filename:
@@ -249,17 +277,7 @@ def extract_grayscale_float32(image: Image.Image) -> np.ndarray:
     Extracts a 2D float32 grayscale array while preserving 12-bit/16-bit PNG
     dynamic range (avoids PIL .convert('L') clipping values > 255).
     """
-    arr = np.asarray(image)
-    if arr.ndim == 2:
-        return arr.astype(np.float32)
-    if arr.ndim == 3:
-        if arr.shape[2] >= 3:
-            r = arr[:, :, 0].astype(np.float32)
-            g = arr[:, :, 1].astype(np.float32)
-            b = arr[:, :, 2].astype(np.float32)
-            return 0.299 * r + 0.587 * g + 0.114 * b
-        return arr[:, :, 0].astype(np.float32)
-    return np.asarray(image.convert("L"), dtype=np.float32)
+    return to_grayscale_float32(image, luma=True)
 
 
 def prepare_multiscale_tta(
@@ -454,13 +472,13 @@ def render_cam_heatmap_overlay(
         norm_grid = np.zeros_like(grid)
 
     cam_uint8 = (norm_grid * 255.0).astype(np.uint8)
-    cam_square = Image.fromarray(cam_uint8, mode="L").resize((max_dim, max_dim), resample=Image.BICUBIC)
+    cam_square = Image.fromarray(cam_uint8).resize((max_dim, max_dim), resample=Image.BICUBIC)
     cam_square_np = np.asarray(cam_square, dtype=np.float32) / 255.0
     v = cam_square_np[pad_top:pad_top + h, pad_left:pad_left + w]
 
     if v.shape != (h, w):
         v = np.asarray(
-            Image.fromarray((v * 255.0).astype(np.uint8), mode="L").resize((w, h), resample=Image.BICUBIC),
+            Image.fromarray((v * 255.0).astype(np.uint8)).resize((w, h), resample=Image.BICUBIC),
             dtype=np.float32,
         ) / 255.0
 
@@ -577,7 +595,9 @@ def evaluate_single_image(
 
             raw_probs_batch = torch.sigmoid(logits).cpu().numpy()
             cal_probs_batch = compute_op_norm(raw_probs_batch, op_t)
-            full_coord_feat_7x7 = 0.65 * relu_feats[0] + 0.35 * relu_feats[1]
+            # CAM uses View 0 only: it is the sole view in full-image letterbox coordinates
+            # (View 1/2 are crops; blending them would smear/shift the heatmap).
+            full_coord_feat_7x7 = relu_feats[0]
 
             for idx, label in enumerate(path_list):
                 if not label or label not in CLASS_CALIBRATION_GATES:
@@ -642,8 +662,7 @@ def evaluate_single_image(
 
     detected_findings: list[dict[str, Any]] = []
     subthreshold_findings: list[dict[str, Any]] = []
-    telemetry_rows: list[list[str]] = []
-    composite_cam = np.zeros((16, 16), dtype=np.float32)
+    fused_cams: dict[str, np.ndarray] = {}
 
     for label, gate in CLASS_CALIBRATION_GATES.items():
         weights = agg_weights[label]
@@ -676,58 +695,57 @@ def evaluate_single_image(
             quorum_ok = True
 
         passed_gate = (mean_cal >= effective_min_cal) and (mean_raw >= effective_min_raw) and quorum_ok
-        location = localize_from_cam_grid(fused_cam, label)
-
-        telemetry_rows.append([
-            gate["clinical_name"].title(),
-            f"{mean_cal:.1%}",
-            f"{mean_raw:.1%}",
-            "DETECTED" if passed_gate else "Below Gate",
-            location if passed_gate else "-",
-        ])
-
         record = {
             "raw_label": label,
             "clinical_name": gate["clinical_name"],
             "observation": gate["observation"],
-            "location": location,
+            "location": localize_from_cam_grid(fused_cam, label),
             "cal_prob": mean_cal,
             "raw_prob": mean_raw,
             "min_cal": effective_min_cal,
             "min_raw": effective_min_raw,
             "quorum_str": f"{supporting_models}/{num_models}",
             "passed_gate": passed_gate,
+            "status": "DETECTED" if passed_gate else "Below gate",
         }
+        fused_cams[label] = fused_cam
+        (detected_findings if passed_gate else subthreshold_findings).append(record)
 
-        if passed_gate:
-            detected_findings.append(record)
-            composite_cam += fused_cam * mean_cal
-        else:
-            subthreshold_findings.append(record)
-
-    telemetry_rows.sort(key=lambda r: float(r[1].rstrip("%")), reverse=True)
     detected_findings.sort(key=lambda d: d["cal_prob"], reverse=True)
     subthreshold_findings.sort(key=lambda d: d["cal_prob"], reverse=True)
 
-    # Hierarchical redundancy suppression
+    # Hierarchical redundancy suppression: generic labels are merged into more specific ones.
+    suppressed: set[str] = set()
     specific_airspace = {"Consolidation", "Pneumonia", "Atelectasis", "Edema"}
     if any(d["raw_label"] in specific_airspace for d in detected_findings):
-        detected_findings = [
-            d for d in detected_findings
-            if d["raw_label"] not in ("Lung Opacity", "Infiltration")
-        ]
-
+        suppressed.update({"Lung Opacity", "Infiltration"})
     if any(d["raw_label"] == "Cardiomegaly" for d in detected_findings):
-        detected_findings = [
-            d for d in detected_findings
-            if d["raw_label"] != "Enlarged Cardiomediastinum"
-        ]
+        suppressed.add("Enlarged Cardiomediastinum")
+    for d in detected_findings:
+        if d["raw_label"] in suppressed:
+            d["status"] = "Merged (redundant)"
+    top_findings = [d for d in detected_findings if d["raw_label"] not in suppressed][:MAX_REPORTED_FINDINGS]
 
-    top_findings = detected_findings[:4]
+    composite_cam = np.zeros((16, 16), dtype=np.float32)
+    for d in top_findings:
+        composite_cam += fused_cams[d["raw_label"]] * d["cal_prob"]
+
+    telemetry_rows = [
+        [
+            d["clinical_name"].title(),
+            f"{d['cal_prob']:.1%}",
+            f"{d['raw_prob']:.1%}",
+            d["quorum_str"],
+            d["status"],
+            d["location"] if d["passed_gate"] else "-",
+        ]
+        for d in sorted(detected_findings + subthreshold_findings, key=lambda d: d["cal_prob"], reverse=True)
+    ]
+
     overlay_img = (
         render_cam_heatmap_overlay(composite_cam, pad_meta)
         if top_findings
-        else Image.fromarray(pad_meta["display_uint8"], mode="L").convert("RGB")
+        else Image.fromarray(pad_meta["display_uint8"]).convert("RGB")
     )
 
     return {

@@ -8,15 +8,18 @@ Train `HuggingFaceTB/SmolVLM-500M-Instruct` across diverse multi-institutional c
 - Training previously targeted only LLM decoder projections (`q/k/v/o/gate/up/down_proj`), leaving the ViT `out_proj` and `connector` modality projector frozen.
 
 ## Execution Tools (Layer 3)
-1. **Dataset Synthesizer:** [`execution/build_rulebook_dataset.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/build_rulebook_dataset.py)
-2. **Rulebook QLoRA/LoRA Trainer:** [`execution/train_rulebook_vlm.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/train_rulebook_vlm.py)
+1. **Dataset Synthesizer:** [`execution/build_rulebook_dataset.py`](../execution/build_rulebook_dataset.py)
+2. **Rulebook QLoRA/LoRA Trainer:** [`execution/train_rulebook_vlm.py`](../execution/train_rulebook_vlm.py)
 
 ## Supported Datasets (25 Unified Thoracic Classes)
 - **ChestX-Det** (`--chestx-det`): HuggingFace `natealberti/ChestX-Det` — 13 pathologies extracted from exact semantic masks (`id2label` 1..13, `255` = background) with pixel bounding boxes.
 - **PadChest-GR** (`--padchest-gr`): HuggingFace `JasonZZ0601/PadChest-GR-Xray` — grounded radiological findings, anatomical locations, and English sentences.
 - **CheXpert** (`--chexpert-hf`): HuggingFace `danjacobellis/chexpert` — frontal/AP/PA studies across 13 acute/device classes (`label == 3` positives).
-- **VinDr-CXR** (`--vindr-csv`, `--vindr-images`): 22 critical findings + physician bounding boxes.
-- **Custom / NIH / MIMIC-CXR / RSNA / OpenI** (`--custom-jsonl`): Normalized JSONL manifest with `image_path` and `findings: [{label, bbox, zone}]`.
+- **SIIM-Pneumothorax** (`--siim-pneumo`): HuggingFace `nwirandx/siim-pneumothorax-256-2400` — pneumothorax masks -> boxes.
+- **VinDr-CXR** (`--vindr-csv`, `--vindr-images`): 22 critical findings + physician bounding boxes (pixel boxes are grounded with the real image size read from the file header).
+- **Custom / NIH / MIMIC-CXR / RSNA / OpenI** (`--custom-jsonl`): Normalized JSONL manifest with `image_path` and `findings: [{label, bbox, zone}]` (relative image paths resolve against the JSONL's folder).
+
+All sources (streamed and local) are written to `--img-cache-dir` through the same `normalize_cxr_to_rgb` (512x512 RGB JPEG), which is also what v2 inference applies.
 
 ## Standard Operating Workflow
 
@@ -46,8 +49,24 @@ python execution/train_rulebook_vlm.py \
   --lr 1e-4 \
   --lora-r 32 \
   --lora-alpha 64 \
-  --quantize-4bit \
-  --adapt-vision
+  --adapt-vision \
+  --save-every-steps 200
+```
+- Add `--quantize-4bit` only if fp16 runs out of GPU memory (SmolVLM-500M fits a 16 GB T4 in fp16).
+- On Kaggle, point `--output-dir` at `/kaggle/working/...` so the adapter survives the session.
+
+### Step 2b: Read the Results
+- `<output-dir>/` holds the **best epoch** (lowest Section-1/2/3 validation loss) + `rulebook_v2.json` + `metrics.json`.
+- `<output-dir>/last/` holds the rolling `--save-every-steps` checkpoint (crash recovery only).
+- `metrics.json` is measured on the best checkpoint with real generation on unseen validation studies:
+  `pure_rulebook_compliance`, `pure_label_precision/recall/f1`, `pure_abnormal_sensitivity`,
+  `pure_abnormal_normal_bias`, `pure_normal_specificity`, `cad_false_alert_rejection`.
+
+### Step 2c: Use the Adapter
+```bash
+python app.py --adapter ./chestxray_smolvlm_lora_v2
+python execution/benchmark_etiologies.py --adapter ./chestxray_smolvlm_lora_v2 \
+  --manifest ./.tmp/eval_holdout/holdout_manifest.json --test-authenticator-fp --max-samples 200
 ```
 
 ### Step 3: Local Smoke Test (8 GB Apple Silicon Mac)
@@ -65,4 +84,11 @@ python execution/train_rulebook_vlm.py \
 1. **Assistant-Only Loss Masking:** Prompt/system/`<image>` tokens are masked (`labels[:prompt_len] = -100`) so cross-entropy optimizes only the structured 3-section report.
 2. **Class Rebalancing:** `--max-normal-ratio 0.22` and `--min-class-count` prevent majority-normal collapse.
 3. **Dual-Conditioned CoT Samples:** Every image yields both a Pure-Image CoT target and a CAD-Grounded CoT target.
-4. **Validation Audit Gate:** Post-training evaluation automatically checks 5-Rule structure compliance and true-positive finding mention rate before promoting weights.
+4. **Validation Audit Gate:** Post-training evaluation reloads the best checkpoint and checks 5-Rule structure compliance plus exact per-label precision/recall parsed from Sections 2-3.
+
+## Learnings & Edge Cases
+- **Prompts are frozen:** `SYSTEM_RULEBOOK`, `PURE_USER_PROMPT` and `build_cad_prompt` live in `execution/build_rulebook_dataset.py` and are imported by inference. Changing them invalidates trained adapters.
+- **4-bit + `--adapt-vision`:** the connector is trained full-rank (`modules_to_save`), so it must be excluded from NF4 quantization (`llm_int8_skip_modules=["connector", "lm_head"]`); a quantized copy cannot receive gradients.
+- **Audit metric:** never score "finding mentioned" by the first word of a label (e.g. "lung" for *Lung Opacity* matched every report). Use `parse_report_findings`.
+- **Corrupt images:** the dataset skips unreadable files (logged once) instead of crashing hours into a run.
+- **Builder dependencies:** the dataset builder imports only NumPy/Pillow (+ `datasets`), not torch/torchxrayvision.

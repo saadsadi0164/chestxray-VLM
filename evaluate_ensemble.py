@@ -14,16 +14,17 @@ import os
 import sys
 import time
 from pathlib import Path
-from PIL import Image
 
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-from execution.ensemble_cad import (
+from execution.ensemble_cad import (  # noqa: E402
+    SENSITIVITY_OFFSETS,
     VALID_IMAGE_EXTENSIONS,
     evaluate_single_image,
     load_multi_resolution_ensemble,
     render_cam_heatmap_overlay,
     resolve_cnn_device,
 )
+from execution.imaging import load_xray_image  # noqa: E402
 
 
 def discover_xray_images(target_path: str | None) -> list[Path]:
@@ -66,7 +67,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--mode",
-        choices=["balanced", "sensitive", "specific"],
+        choices=list(SENSITIVITY_OFFSETS),
         default="balanced",
         help="Operating threshold mode: balanced (0.0), sensitive (+0.04), or specific (-0.05).",
     )
@@ -88,8 +89,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    sens_map = {"balanced": 0.0, "sensitive": 0.04, "specific": -0.05}
-    sens_offset = sens_map[args.mode]
+    sens_offset = SENSITIVITY_OFFSETS[args.mode]
     device_str = resolve_cnn_device(args.device)
 
     image_paths = discover_xray_images(args.path)
@@ -118,8 +118,7 @@ def main() -> None:
     for idx, img_path in enumerate(image_paths, start=1):
         t0 = time.perf_counter()
         try:
-            pil_img = Image.open(img_path)
-            pil_img.load()
+            pil_img = load_xray_image(img_path)
         except Exception as exc:
             print(f"[{idx}/{len(image_paths)}] SKIPPED {img_path.name} (Unreadable image: {exc})")
             continue
@@ -146,7 +145,7 @@ def main() -> None:
 
         if findings:
             abnormal_count += 1
-            print(f"{'DETECTED PATHOLOGY':<34} | {'CAL %':<7} | {'RAW %':<7} | {'QUORUM':<6} | {'CAM LOCATION'}")
+            print(f"{'DETECTED PATHOLOGY':<34} | {'CAL %':<7} | {'RAW %':<7} | {'QUORUM':<6} | CAM LOCATION")
             print("-" * 78)
             for d in findings:
                 print(

@@ -1,62 +1,105 @@
-# ChestXStudio-VLM: Multi-Resolution Chest X-Ray Analysis & Rulebook VLM
+# ChestXStudio-VLM
 
-**Author:** M. Saad Sadi  
-**Environment:** macOS (Apple Silicon MPS Acceleration) & Kaggle/Cloud GPU (QLoRA)
+**Author:** M. Saad Sadi
 
----
+Local chest X-ray workstation and VLM training framework. A 4-model CAD ensemble detects and
+localizes findings; a fine-tuned **SmolVLM-500M** writes a structured report under a 5-rule
+clinical rulebook and (v2 adapters) independently confirms or rejects each CAD alert.
 
-## Overview
-`ChestXStudio-VLM` is a locally runnable medical imaging workstation and VLM training framework engineered to interpret frontal chest radiographs under a strict **5-Rule Clinical Rulebook**, preventing hallucinated findings and "Normal-biased" omissions.
-
-### Two-Stage Audited Clinical Pipeline
-1. **Stage 1 — Multi-Resolution Vision CAD & 16x16 CAM (`execution/ensemble_cad.py`):**
-   - **3× `DenseNet121` (224×224):** `all` (NIH/CheXpert/MIMIC/PadChest/OpenI), `chex` (Stanford CheXpert), `mimic_ch` (MIT MIMIC-CXR)
-   - **1× `ResNet50` (512×512):** `resnet50-res512-all` (PadChest/NIH/RSNA/SIIM-Pneumothorax/VinDr-CXR)
-   - **16-Bit-Safe 3-View Aspect-Preserved TTA** + piecewise `op_norm` calibration + **Dual-Gate & Multi-Model Quorum** + **16×16 Multi-Resolution Spatial CAM**
-2. **Stage 2 — Multimodal VLM & Anti-Hallucination Auditor (`execution/analyze_xray.py`):**
-   - `HuggingFaceTB/SmolVLM-500M-Instruct` + local QLoRA medical adapter (`chestxray_smolvlm_lora/`, Rank `r=16`, `α=32`) with global chest context (`do_image_splitting=False`)
-   - **Clause-Level Anti-Hallucination Guardrail** validating VLM statements against CAD detections and enforcing the 5-Rule Clinical Rulebook.
+> **Disclaimer:** research and educational use only. Not an FDA/CE-cleared medical device.
 
 ---
 
-## 5-Rule Clinical Rulebook
-1. **Systematic Search:** Evaluates airways, lungs/pleura, mediastinum, heart, and osseous thoracic cage.
-2. **Observation Before Etiology:** Documents physical visual features before stating a clinical diagnosis.
-3. **Spatial Grounding:** Grounds every finding to an anatomical zone using fused 16×16 CAMs (or bounding boxes in training).
-4. **Explicit Negatives:** Explicitly states absence of unpresent acute emergencies (`pneumothorax`, `pleural effusion`, `consolidation`, `pulmonary edema`, `fracture`).
-5. **Uncertainty Calibration:** Calibrates phrasing (`strongly consistent with` vs `suggestive of`) to Dual-Gate probability scores.
+## How it works
+
+1. **Stage 1 — CAD ensemble + heatmap** ([`execution/ensemble_cad.py`](execution/ensemble_cad.py))
+   - 3× DenseNet121 @ 224 (`all`, `chex`, `mimic_ch`) + 1× ResNet50 @ 512 (TorchXRayVision).
+   - 12/16-bit-safe preprocessing, 3-view test-time augmentation, `op_norm` calibration,
+     Dual-Gate (calibrated + raw probability) and multi-model quorum.
+   - Fused 16×16 class-activation map → laterality + lung zone for every finding.
+2. **Stage 2 — VLM** ([`execution/analyze_xray.py`](execution/analyze_xray.py))
+   - `HuggingFaceTB/SmolVLM-500M-Instruct` + LoRA adapter.
+   - **v2 adapters** (folder contains `rulebook_v2.json`): receive the CAD alerts in the exact
+     training prompt format and act as a *CAD authenticator*. Their Section 2/3 verdict marks each
+     CAD finding as `confirmed` / `not confirmed`; disagreement downgrades the Rule-5 phrasing.
+     Findings the VLM reports that the CAD did not are listed separately as unverified.
+   - **v1 adapter** (the bundled OpenI `chestxray_smolvlm_lora/`): free-text commentary that is
+     filtered clause-by-clause against the CAD findings.
+   - If the VLM fails, the CAD report is still returned.
+
+### 5-rule clinical rulebook
+1. **Systematic search** — airways, lungs/pleura, mediastinum, heart, bones.
+2. **Observation before etiology** — visual features before the diagnosis.
+3. **Spatial grounding** — every finding has a side and zone.
+4. **Explicit negatives** — absent acute emergencies are stated as absent.
+5. **Uncertainty calibration** — phrasing follows the calibrated probability.
 
 ---
 
-## Repository Structure
-- [`app.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/app.py) — Gradio 6.0 Clinical Workstation UI (Audited Hybrid + Pure VLM modes)
-- [`inference.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/inference.py) — Offline CLI single-image diagnostic runner
-- [`evaluate_ensemble.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/evaluate_ensemble.py) — Batch CLI evaluator with CSV telemetry & CAM overlay exports
-- [`execution/ensemble_cad.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/ensemble_cad.py) — Shared 4-model CAD ensemble & 16×16 CAM engine
-- [`execution/analyze_xray.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/analyze_xray.py) — Shared LoRA VLM + clause-level anti-hallucination auditor
-- [`execution/build_rulebook_dataset.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/build_rulebook_dataset.py) — Multi-dataset (ChestX-Det, VinDr-CXR, NIH/CheXpert/MIMIC/OpenI) 5-Rule CoT builder
-- [`execution/train_rulebook_vlm.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/execution/train_rulebook_vlm.py) — Multi-dataset QLoRA/LoRA fine-tuning pipeline (with assistant-only loss masking & projector/ViT adaptation)
-- [`directives/`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/directives) — Layer 1 Standard Operating Procedures
-- [`tests/test_pipeline.py`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/tests/test_pipeline.py) — Automated unit & regression test suite
-- [`chestxray_smolvlm_lora/`](file:///Users/saadsadi/Desktop/chest%20x-ray%20VLM/chestxray_smolvlm_lora) — Trained QLoRA medical adapter weights
+## Setup
 
----
-
-## Quick Usage
 ```bash
-source .venv/bin/activate
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-# 1. Launch Gradio Workstation
+The first run downloads the TorchXRayVision weights (GitHub) and SmolVLM (Hugging Face, ~1 GB).
+
+## Usage
+
+```bash
+# Gradio workstation (http://127.0.0.1:7860)
 python app.py
+python app.py --adapter ./chestxray_smolvlm_lora_v2   # use a newly trained adapter
+python app.py --no-vlm                                # CAD ensemble only
 
-# 2. Single-study CLI inference
-python inference.py --image 1002_IM-0004-1001.dcm.png --mode audited
+# Single study from the command line
+python inference.py --image xray.png
+python inference.py --image xray.png --no-vlm --save-overlay cam.png --json result.json
+python inference.py --image xray.png --mode pure_vlm
 
-# 3. Batch folder ensemble audit (outputs saved to ./.tmp/ensemble_audit_outputs/)
-python evaluate_ensemble.py 1002_IM-0004-1001.dcm.png --save-cam
+# Batch CAD audit of a folder (CSV + heatmaps in ./.tmp/ensemble_audit_outputs/)
+python evaluate_ensemble.py ./my_xrays --save-cam
 
-# 4. Run regression tests
+# Tests
 python -m unittest discover -s tests -v
 ```
 
-> **Disclaimer:** For academic research and educational use only. Not an FDA/CE-cleared medical device.
+Accepted inputs: PNG, JPG, TIFF, BMP, WebP, including 12/16-bit grayscale.
+
+## Training a v2 adapter
+
+The full workflow (dataset build → train on a CUDA GPU → benchmark) is in
+[`directives/train_vlm.md`](directives/train_vlm.md). Short version:
+
+```bash
+python execution/build_rulebook_dataset.py --chestx-det --padchest-gr --chexpert-hf --siim-pneumo \
+    --max-per-source 3000 --out-dir ./.tmp/rulebook_dataset
+python execution/train_rulebook_vlm.py \
+    --train-jsonl ./.tmp/rulebook_dataset/train.jsonl --val-jsonl ./.tmp/rulebook_dataset/val.jsonl \
+    --output-dir ./chestxray_smolvlm_lora_v2 --adapt-vision --save-every-steps 200
+python app.py --adapter ./chestxray_smolvlm_lora_v2
+```
+
+The best epoch is saved to `--output-dir` together with `rulebook_v2.json` and `metrics.json`
+(format compliance, label precision/recall, abnormal sensitivity, normal specificity and
+false-CAD-alert rejection measured on unseen validation studies).
+
+---
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| [`app.py`](app.py) | Gradio workstation (audited hybrid + pure VLM) |
+| [`inference.py`](inference.py) | Single-study CLI |
+| [`evaluate_ensemble.py`](evaluate_ensemble.py) | Batch CAD evaluator (CSV + heatmaps) |
+| [`execution/ensemble_cad.py`](execution/ensemble_cad.py) | CAD ensemble, calibration, Dual-Gate, CAM |
+| [`execution/analyze_xray.py`](execution/analyze_xray.py) | End-to-end pipeline, VLM, guardrail, report synthesis |
+| [`execution/imaging.py`](execution/imaging.py) | Image loading and the shared intensity normalization |
+| [`execution/build_rulebook_dataset.py`](execution/build_rulebook_dataset.py) | Prompts, ontology, multi-dataset training-set builder, report parser |
+| [`execution/train_rulebook_vlm.py`](execution/train_rulebook_vlm.py) | LoRA / QLoRA trainer with validation audit |
+| [`execution/benchmark_etiologies.py`](execution/benchmark_etiologies.py) | Holdout benchmark (acceptance gates 1–4) |
+| [`directives/`](directives) | Standard operating procedures |
+| [`tests/`](tests) | Unit and regression tests |
+| [`chestxray_smolvlm_lora/`](chestxray_smolvlm_lora) | Bundled v1 (OpenI) adapter |
