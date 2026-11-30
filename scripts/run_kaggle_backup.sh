@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ChestXStudio-VLM: One-stage-per-session Kaggle runner for Vision Core backup.
-# Usage: STAGE=<check|data|preflight|smoke|train|calibrate|test|restore> bash scripts/run_kaggle_backup.sh
+# Usage: STAGE=<check|data|preflight|smoke|train|calibrate|recalibrate|test|restore|cleanup> bash scripts/run_kaggle_backup.sh
 
 WORK="${WORK:-/kaggle/working}"
 IMG_DIR="${IMG_DIR:-${WORK}/vision_images}"
@@ -10,6 +10,8 @@ DATA_DIR="${DATA_DIR:-${WORK}/vision_dataset}"
 SMOKE_DIR="${SMOKE_DIR:-${WORK}/vision_smoke}"
 TRAIN_DIR="${TRAIN_DIR:-${WORK}/vision_train}"
 CALIB_DIR="${CALIB_DIR:-${WORK}/vision_calib}"
+# Study 3 Amendment A: two-stage re-calibration output; the one-time test reads this folder.
+CALIB2_DIR="${CALIB2_DIR:-${WORK}/vision_calib_2s}"
 TEST_DIR="${TEST_DIR:-${WORK}/vision_test}"
 LOCKED_DIR="${LOCKED_DIR:-/kaggle/input/chestxray-locked-testset}"
 V31_JSON="${V31_JSON:-/kaggle/input/chestxray-v31-outputs/v3_test.json}"
@@ -56,7 +58,7 @@ BACKUP_TRAIN_ARGS=(
   --selection-metric source_stratified
 )
 
-VALID_STAGES="check data preflight smoke train calibrate cleanup test restore"
+VALID_STAGES="check data preflight smoke train calibrate cleanup test restore recalibrate"
 RESOLVED_LOCKED_DIR=""
 RESOLVED_V31_JSON=""
 
@@ -666,9 +668,32 @@ if op.get("rule"):
   return "${calib_rc}"
 }
 
+stage_recalibrate() {
+  echo "=== [STAGE=recalibrate] Study 3 Amendment A: two-stage re-calibration (saved probabilities only) ==="
+  if [[ -e "${CALIB2_DIR}" ]]; then
+    echo "ERROR: ${CALIB2_DIR} already exists; refusing to overwrite a re-calibration." >&2
+    return 1
+  fi
+  local rc=0
+  "${PYTHON_BIN}" execution/recalibrate_two_stage.py \
+    --train-output-dir "${TRAIN_DIR}" \
+    --calib-dir "${CALIB_DIR}" \
+    --out-dir "${CALIB2_DIR}" \
+    --operating-source CheXpert \
+    --operating-source PadChest-GR \
+    --operating-source SIIM \
+    --suppress-classes-below 10 || rc=$?
+  if [[ "${rc}" -ne 0 && "${rc}" -ne 1 ]]; then
+    echo "ERROR: re-calibration failed (exit code ${rc})." >&2
+    return "${rc}"
+  fi
+  echo "Two-stage go/no-go: ${CALIB2_DIR}/go_no_go_calibrated.json (exit code ${rc}: 0 = PASS_VALIDATION, 1 = FAIL)"
+  return 0
+}
+
 stage_test() {
-  echo "=== [STAGE=test] One-Time Locked Test Evaluation ==="
-  local go_no_go_path="${CALIB_DIR}/go_no_go_calibrated.json"
+  echo "=== [STAGE=test] One-Time Locked Test Evaluation (two-stage, STUDY3_AMENDMENT_A.md) ==="
+  local go_no_go_path="${CALIB2_DIR}/go_no_go_calibrated.json"
   if [[ ! -f "${go_no_go_path}" ]]; then
     echo "ERROR: Refusing STAGE=test (without calling Python): missing ${go_no_go_path}." >&2
     return 1
@@ -684,11 +709,11 @@ stage_test() {
   resolve_v31_json
 
   "${PYTHON_BIN}" execution/run_backup_test.py \
-    --calib-dir "${CALIB_DIR}" \
+    --calib-dir "${CALIB2_DIR}" \
     --train-output-dir "${TRAIN_DIR}" \
     --reports-dir "${RESOLVED_LOCKED_DIR}" \
     --hash-file directives/locked_testset_sha256.json \
-    --decision-rule directives/STUDY3_PREREG.md \
+    --decision-rule directives/STUDY3_AMENDMENT_A.md \
     --v31-results "${RESOLVED_V31_JSON}" \
     --out-dir "${TEST_DIR}" \
     --deciding-exclude-source ChestX-Det \
@@ -729,7 +754,7 @@ stage_restore() {
     return 1
   fi
 
-  local dirs=("vision_images" "vision_dataset" "vision_smoke" "vision_train" "vision_calib")
+  local dirs=("vision_images" "vision_dataset" "vision_smoke" "vision_train" "vision_calib" "vision_calib_2s")
   local d=""
   local found=0
 
@@ -794,6 +819,7 @@ run_stage() {
     smoke) stage_smoke ;;
     train) stage_train ;;
     calibrate) stage_calibrate ;;
+    recalibrate) stage_recalibrate ;;
     cleanup) stage_cleanup ;;
     test) stage_test ;;
     restore) stage_restore ;;

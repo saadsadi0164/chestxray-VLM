@@ -358,7 +358,7 @@ def build_preregistration_record(
 STUDY2_MIN_CLASS_SUPPORT = 5
 STUDY2_PREREG_FILENAME = "STUDY2_PREREG.md"
 # Study 3 decides on the same 175-study subset with the same rule (STUDY3_PREREG.md).
-SUBSET_PREREG_FILENAMES = (STUDY2_PREREG_FILENAME, "STUDY3_PREREG.md")
+SUBSET_PREREG_FILENAMES = (STUDY2_PREREG_FILENAME, "STUDY3_PREREG.md", "STUDY3_AMENDMENT_A.md")
 
 
 def _exact_macro_sensitivity(summary: dict[str, Any], min_support: int = 1) -> float:

@@ -102,6 +102,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
             "SMOKE_DIR": str(work / "vision_smoke"),
             "TRAIN_DIR": str(work / "vision_train"),
             "CALIB_DIR": str(work / "vision_calib"),
+            "CALIB2_DIR": str(work / "vision_calib_2s"),
             "TEST_DIR": str(work / "vision_test"),
             "LOCKED_DIR": str(root / "locked_input"),
             "V31_JSON": str(root / "v31_input" / "v3_test.json"),
@@ -342,7 +343,10 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(self._read_recorded_calls(call_log), [])
 
             # 2) FAIL go_no_go_calibrated.json -> refuse without calling Python
-            calib_dir = Path(env["CALIB_DIR"])
+            # (Study 3 Amendment A: the test reads the two-stage folder; a PASS in vision_calib alone is not enough)
+            single = Path(env["CALIB_DIR"]); single.mkdir(parents=True)
+            (single / "go_no_go_calibrated.json").write_text(json.dumps({"overall": "PASS_VALIDATION"}), encoding="utf-8")
+            calib_dir = Path(env["CALIB2_DIR"])
             calib_dir.mkdir(parents=True)
             go_no_go = calib_dir / "go_no_go_calibrated.json"
             go_no_go.write_text(json.dumps({"overall": "FAIL"}), encoding="utf-8")
@@ -359,11 +363,11 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(len(test_calls), 1)
             args = test_calls[0][1:]
             expected_pairs = {
-                "--calib-dir": env["CALIB_DIR"],
+                "--calib-dir": env["CALIB2_DIR"],
                 "--train-output-dir": env["TRAIN_DIR"],
                 "--reports-dir": str(locked),
                 "--hash-file": "directives/locked_testset_sha256.json",
-                "--decision-rule": "directives/STUDY3_PREREG.md",
+                "--decision-rule": "directives/STUDY3_AMENDMENT_A.md",
                 "--v31-results": str(v31_path),
                 "--out-dir": env["TEST_DIR"],
             }
@@ -424,12 +428,12 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertIn("check", res_bad.stderr)
             self.assertIn("restore", res_bad.stderr)
 
-            for stage in ("check", "data", "preflight", "smoke", "train", "calibrate", "test", "restore"):
+            for stage in ("check", "data", "preflight", "smoke", "train", "calibrate", "recalibrate", "test", "restore"):
                 sroot = root / f"s_{stage}"
                 _create_fake_locked_dir(sroot / "locked_input")
                 env = self._base_env(sroot, fake_py)
                 if stage == "test":
-                    cdir = Path(env["CALIB_DIR"])
+                    cdir = Path(env["CALIB2_DIR"])
                     cdir.mkdir(parents=True)
                     (cdir / "go_no_go_calibrated.json").write_text('{"overall":"PASS_VALIDATION"}', encoding="utf-8")
                     v31_p = Path(env["V31_JSON"])
@@ -499,7 +503,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
 
             # Test stage also resolves nested LOCKED_DIR and nested V31_JSON
             call_log.unlink()
-            cdir = Path(env["CALIB_DIR"])
+            cdir = Path(env["CALIB2_DIR"])
             cdir.mkdir(parents=True)
             (cdir / "go_no_go_calibrated.json").write_text('{"overall":"PASS_VALIDATION"}', encoding="utf-8")
             res_test = self._run_stage("test", env)
@@ -524,8 +528,8 @@ class TestKaggleBackupScripts(unittest.TestCase):
             env_v0 = self._base_env(root / "v31_zero", fake_py)
             _create_fake_locked_dir(Path(env_v0["LOCKED_DIR"]))
             Path(env_v0["V31_JSON"]).parent.mkdir(parents=True)
-            Path(env_v0["CALIB_DIR"]).mkdir(parents=True)
-            (Path(env_v0["CALIB_DIR"]) / "go_no_go_calibrated.json").write_text(
+            Path(env_v0["CALIB2_DIR"]).mkdir(parents=True)
+            (Path(env_v0["CALIB2_DIR"]) / "go_no_go_calibrated.json").write_text(
                 '{"overall":"PASS_VALIDATION"}', encoding="utf-8"
             )
             self.assertNotEqual(self._run_stage("test", env_v0).returncode, 0)
@@ -794,6 +798,8 @@ exec {real_py} "$@"
             cdir = Path(env["CALIB_DIR"])
             cdir.mkdir(parents=True)
             (cdir / "go_no_go_calibrated.json").write_text('{"overall":"PASS_VALIDATION"}', encoding="utf-8")
+            c2 = Path(env["CALIB2_DIR"]); c2.mkdir(parents=True)
+            (c2 / "go_no_go_calibrated.json").write_text('{"overall":"PASS_VALIDATION"}', encoding="utf-8")
             self._run_stage("calibrate", env)
             cal = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/calibrate_vision_core.py"][0]
             self.assertEqual([cal[i + 1] for i, a in enumerate(cal) if a == "--operating-source"],
@@ -808,9 +814,10 @@ exec {real_py} "$@"
             self._run_stage("test", env)
             tst = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/run_backup_test.py"][0]
             self.assertEqual(tst[tst.index("--deciding-exclude-source") + 1], "ChestX-Det")
-            self.assertEqual(tst[tst.index("--decision-rule") + 1], "directives/STUDY3_PREREG.md")
+            self.assertEqual(tst[tst.index("--decision-rule") + 1], "directives/STUDY3_AMENDMENT_A.md")
+            self.assertEqual(tst[tst.index("--calib-dir") + 1], env["CALIB2_DIR"])
             self.assertEqual(tst[tst.index("--deciding-ids-file") + 1], "directives/study2_deciding_ids.json")
-            self.assertTrue((REPO_ROOT / "directives" / "STUDY3_PREREG.md").is_file())
+            self.assertTrue((REPO_ROOT / "directives" / "STUDY3_AMENDMENT_A.md").is_file())
             # cleanup removes bulky intermediates only
             img = Path(env["IMG_DIR"]); img.mkdir(parents=True); (img / "a.png").write_bytes(b"x")
             tr = Path(env["TRAIN_DIR"]); tr.mkdir(parents=True)
@@ -977,6 +984,28 @@ exit 0
             self.assertIn("need at least 999999 GB free", res.stdout + res.stderr)
             self.assertFalse(any(c and c[0] == "execution/train_vision_core.py"
                                  for c in self._read_recorded_calls(call_log)))
+
+    def test_21_recalibrate_stage_args_and_refuses_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            env = self._base_env(root, fake_py)
+            res = self._run_stage("recalibrate", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            rc = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/recalibrate_two_stage.py"]
+            self.assertEqual(len(rc), 1)
+            a = rc[0]
+            self.assertEqual(a[a.index("--train-output-dir") + 1], env["TRAIN_DIR"])
+            self.assertEqual(a[a.index("--calib-dir") + 1], env["CALIB_DIR"])
+            self.assertEqual(a[a.index("--out-dir") + 1], env["CALIB2_DIR"])
+            self.assertEqual([a[i + 1] for i, x in enumerate(a) if x == "--operating-source"],
+                             ["CheXpert", "PadChest-GR", "SIIM"])
+            self.assertEqual(a[a.index("--suppress-classes-below") + 1], "10")
+            Path(env["CALIB2_DIR"]).mkdir(parents=True)
+            res2 = self._run_stage("recalibrate", env)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("refusing to overwrite", res2.stdout + res2.stderr)
 
 
 if __name__ == "__main__":

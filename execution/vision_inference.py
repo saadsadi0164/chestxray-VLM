@@ -62,17 +62,54 @@ def _validate_thresholds(raw: Any) -> dict[str, float | None]:
     return cleaned
 
 
-def load_thresholds(path: str | os.PathLike[str]) -> dict[str, float | None]:
+TWO_STAGE_RULES: tuple[str, ...] = ("two_stage_f1_v1",)
+
+
+def _validate_any_thresholds(raw: Any) -> dict[str, Any]:
     """
-    Loads and strictly validates per-class operating thresholds from a JSON file.
-    Requires all 25 finding classes (no "Normal", no missing/extra classes) with values
-    strictly in (0, 1) or null (disabled).
+    Flat per-class thresholds (single-threshold rule), or the Study 3 Amendment A two-stage format
+    {"rule": "two_stage_f1_v1", "gate": {...}, "finding": {...}} where both maps follow the flat rules and a
+    class is null in "finding" exactly when it is null in "gate" (suppressed).
+    """
+    if isinstance(raw, dict) and "rule" in raw:
+        if set(raw) != {"rule", "gate", "finding"} or raw["rule"] not in TWO_STAGE_RULES:
+            raise ValueError(f"Two-stage thresholds must be exactly rule/gate/finding with rule in {TWO_STAGE_RULES}")
+        gate = _validate_thresholds(raw["gate"])
+        finding = _validate_thresholds(raw["finding"])
+        mismatch = [c for c in FINDING_CLASSES if (gate[c] is None) != (finding[c] is None)]
+        if mismatch:
+            raise ValueError(f"Two-stage thresholds: null in only one of gate/finding for {mismatch}")
+        return {"rule": raw["rule"], "gate": gate, "finding": finding}
+    return _validate_thresholds(raw)
+
+
+def select_reported_classes(probabilities: dict[str, float], thresholds: dict[str, Any]) -> list[str]:
+    """
+    Classes a report lists. Flat thresholds: p >= tau. Two-stage: the study is abnormal iff some class reaches
+    its gate threshold; then classes reaching their finding threshold are listed (if none, the classes that
+    reached their gate threshold).
+    """
+    if "rule" in thresholds:
+        gate, finding = thresholds["gate"], thresholds["finding"]
+        crossed = [c for c in FINDING_CLASSES if gate[c] is not None and probabilities[c] >= gate[c]]
+        if not crossed:
+            return []
+        listed = [c for c in FINDING_CLASSES if finding[c] is not None and probabilities[c] >= finding[c]]
+        return listed or crossed
+    return [c for c in FINDING_CLASSES if thresholds[c] is not None and probabilities[c] >= thresholds[c]]
+
+
+def load_thresholds(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """
+    Loads and strictly validates operating thresholds from a JSON file: either per-class thresholds for all 25
+    finding classes (no "Normal", no missing/extra classes; values strictly in (0, 1) or null = disabled), or
+    the two-stage format (see `_validate_any_thresholds`).
     """
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Thresholds file not found: {p}")
     raw = json.loads(p.read_text(encoding="utf-8"))
-    return _validate_thresholds(raw)
+    return _validate_any_thresholds(raw)
 
 
 def _resolve_model_device(model: RadDinoVisionCore, device: str | torch.device | None) -> torch.device:
@@ -95,7 +132,7 @@ def detect_findings(
     sigmoid probabilities (ignoring "Normal"), localizes positive classes via
     `localize_spatial_map`, and renders the backup v3 report.
     """
-    clean_thresholds = _validate_thresholds(thresholds)
+    clean_thresholds = _validate_any_thresholds(thresholds)
 
     model_classes = list(getattr(model, "classes", []))
     if model_classes != list(AUX_CLASSES):
@@ -132,19 +169,15 @@ def detect_findings(
     }
 
     findings: list[dict[str, str]] = []
-    for cls in FINDING_CLASSES:
-        tau = clean_thresholds[cls]
-        if tau is None:
-            continue
-        if probabilities[cls] >= tau:
-            cls_idx = AUX_CLASS_TO_IDX[cls]
-            zone = localize_spatial_map(
-                spatial_maps[0, cls_idx],
-                cls,
-                letterbox_meta=letterbox_meta,
-                image_size=img_size,
-            )
-            findings.append({"label": cls, "zone": zone})
+    for cls in select_reported_classes(probabilities, clean_thresholds):
+        cls_idx = AUX_CLASS_TO_IDX[cls]
+        zone = localize_spatial_map(
+            spatial_maps[0, cls_idx],
+            cls,
+            letterbox_meta=letterbox_meta,
+            image_size=img_size,
+        )
+        findings.append({"label": cls, "zone": zone})
 
     findings.sort(key=lambda item: (URGENCY[item["label"]], item["label"]))
     report = write_report(findings)
@@ -210,7 +243,7 @@ def run_backup_on_manifest(
     if out_p.exists():
         raise FileExistsError("Refusing to overwrite existing output file.")
 
-    clean_thresholds = _validate_thresholds(thresholds)
+    clean_thresholds = _validate_any_thresholds(thresholds)
     rows = _load_manifest_rows(Path(manifest_path))
 
     out_lines: list[str] = []

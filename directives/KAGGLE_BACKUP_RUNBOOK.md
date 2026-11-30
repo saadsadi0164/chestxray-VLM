@@ -205,6 +205,20 @@ Run these two cells one at a time in the **same live session**:
 **Do NOT run `STAGE=test` until Claude reviews and approves the `calibrate` results.**
 If `go_no_go_calibrated.json` says `FAIL`, do **not** run `STAGE=test` — proceed straight to Step 5 to download your training/calibration outputs.
 
+#### Study 3 Amendment A (two-stage report): run `recalibrate` after `calibrate`
+Since `directives/STUDY3_AMENDMENT_A.md`, the **two-stage** result decides, not the single-threshold one above.
+After `calibrate` (same session, or a new session after `PREV_DIR=... STAGE=restore`), run once:
+
+```bash
+!cd /kaggle/working/code && STAGE=recalibrate bash scripts/run_kaggle_backup.sh
+```
+
+It reads `vision_calib/val_calib_probabilities.jsonl` (no model re-run) and writes `vision_calib_2s/`
+(`thresholds.json`, `calibration_report.json`, `go_no_go_calibrated.json`); it refuses if that folder exists.
+Send Claude `vision_calib_2s/go_no_go_calibrated.json` and `vision_calib_2s/calibration_report.json` together
+with the `vision_calib/` files. `STAGE=test` requires `vision_calib_2s/go_no_go_calibrated.json` =
+`PASS_VALIDATION` and Claude's review with the owner; the code is pinned to a commit that contains the amendment.
+
 ### Step 4: One-Time Locked Test (Same Live Session, Only After Claude Approves `calibrate`)
 
 > **One-Time Rule**
