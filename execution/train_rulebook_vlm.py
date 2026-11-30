@@ -783,6 +783,8 @@ def evaluate_validation_compliance(
     compliant = 0
     label_rows: list[dict[str, Any]] = []
     side_total = side_ok = 0
+    # Bias audit: recall split by finding side and by source dataset (a large gap = biased model).
+    group_hits: dict[str, list[int]] = {}
     for row in pure_rows:
         try:
             pred_txt = _generate(row)
@@ -792,8 +794,24 @@ def evaluate_validation_compliance(
         compliant += validate_rulebook_compliance(pred_txt)[0]
         pred = parse_report_findings(pred_txt)
         label_rows.append({"gt": _gt(row), "pred": set(pred)})
+        for canon in _gt(row):
+            demo = row.get("demographics") or {}
+            keys = [f"source_{str(row.get('source', 'unknown')).split('-')[0]}"]
+            if demo.get("sex"):
+                keys.append(f"sex_{demo['sex']}")
+            if isinstance(demo.get("age"), int):
+                keys.append("age_" + ("under40" if demo["age"] < 40 else "40to64" if demo["age"] < 65 else "65plus"))
+            for key in keys:
+                group_hits.setdefault(key, [0, 0])
+                group_hits[key][0] += canon in pred
+                group_hits[key][1] += 1
         for f in row.get("findings") or []:  # laterality only where the label has a grounded side
             gt_side = _side(f.get("zone")) if f.get("grounded") else None
+            if gt_side in ("right", "left"):
+                key = f"side_{gt_side}"
+                group_hits.setdefault(key, [0, 0])
+                group_hits[key][0] += f["label"] in pred
+                group_hits[key][1] += 1
             if gt_side and f["label"] in pred and _side(pred[f["label"]]):
                 side_total += 1
                 side_ok += _side(pred[f["label"]]) == gt_side
@@ -841,6 +859,8 @@ def evaluate_validation_compliance(
     }
     metrics.update({f"pure_{k}": v for k, v in _report_label_metrics(label_rows).items()})
     metrics["pure_laterality_accuracy"] = (side_ok / side_total) if side_total else float("nan")
+    for key, (hit, tot) in sorted(group_hits.items()):
+        metrics[f"bias_recall_{key}"] = hit / tot if tot else float("nan")
     metrics["cad_reject_samples"] = float(reject_total)
     metrics["cad_false_alert_rejection"] = (rejected / reject_total) if reject_total else float("nan")
     metrics["cad_missed_finding_recovery"] = (recovered / missed_total) if missed_total else float("nan")
@@ -914,6 +934,8 @@ def main() -> None:
     parser.add_argument("--no-augment", action="store_true", help="Disable non-flip training image augmentation.")
     parser.add_argument("--dry-run-steps", type=int, default=0, help="Stop after N optimizer steps for smoke testing.")
     parser.add_argument("--save-every-steps", type=int, default=0, help="Also save a rolling '<output-dir>/last' adapter every N optimizer steps (crash safety).")
+    parser.add_argument("--init-adapter", type=str, default=None,
+                        help="Start from these adapter weights (e.g. '<output-dir>/last' to resume an interrupted run).")
     parser.add_argument("--eval-samples", type=int, default=30, help="Number of pure-mode val studies generated in the final audit.")
     args = parser.parse_args()
 
@@ -1005,6 +1027,11 @@ def main() -> None:
         device=device,
         amp_dtype=amp_dtype,
     )
+
+    if args.init_adapter:
+        if not _reload_best_adapter(model, Path(args.init_adapter)):
+            raise RuntimeError(f"--init-adapter could not be loaded: {args.init_adapter}")
+        print(f"[Trainer] Initialized adapter weights from {args.init_adapter}")
 
     vis_hook: VisualConnectorHook | None = None
     aux_head: nn.Module | None = None

@@ -71,15 +71,15 @@ ETIOLOGY_SYNONYMS: dict[str, list[str]] = {
     "normal": ["no acute", "normal", "no active"],
 }
 
-FP_INJECTION_POOL: list[tuple[str, str]] = [
+FP_INJECTION_POOL: list[tuple[str, str]] = [  # laterality-balanced (3 right / 3 left)
     ("Pneumothorax", "right apical pleural space"),
     ("Effusion", "left costophrenic angle and lower pleural space"),
     ("Consolidation", "right lower lung zone / lung base"),
     ("Edema", "bilateral perihilar and basilar lung fields"),
     ("Cardiomegaly", "central mediastinum and cardiac silhouette"),
-    ("Mass", "right upper lung zone (apical)"),
-    ("Nodule", "left mid lung zone"),
-    ("Fracture", "right osseous thoracic cage"),
+    ("Mass", "left upper lung zone (apical)"),
+    ("Nodule", "right mid lung zone"),
+    ("Fracture", "left osseous thoracic cage"),
 ]
 
 _CAD_FLAG_PREFIX_RE = re.compile(

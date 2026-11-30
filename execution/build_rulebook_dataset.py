@@ -330,20 +330,32 @@ _DISTRACTOR_POOL: list[str] = [
     "Pleural Thickening",
 ]
 
-_DISTRACTOR_ZONES: dict[str, list[str]] = {
-    "Pneumothorax": ["right apical pleural space", "left apical pleural space", "right apicolateral pleural space"],
-    "Effusion": ["right costophrenic angle and lower pleural space", "left costophrenic angle and lower pleural space"],
-    "Consolidation": ["right lower lung zone / lung base", "left lower lung zone / lung base", "right mid lung zone"],
+_DISTRACTOR_ZONES_BASE: dict[str, list[str]] = {
+    "Pneumothorax": ["right apical pleural space", "right apicolateral pleural space"],
+    "Effusion": ["right costophrenic angle and lower pleural space"],
+    "Consolidation": ["right lower lung zone / lung base", "right mid lung zone"],
     "Edema": ["bilateral perihilar and basilar lung fields"],
     "Cardiomegaly": ["central mediastinum and cardiac silhouette"],
-    "Mass": ["right upper lung zone (apical)", "left mid lung zone"],
-    "Nodule": ["right mid lung zone", "left upper lung zone (apical)"],
-    "Atelectasis": ["left lower lung zone / lung base", "right lower lung zone / lung base"],
-    "Fracture": ["right osseous thoracic cage", "left osseous thoracic cage"],
+    "Mass": ["right upper lung zone (apical)", "right mid lung zone"],
+    "Nodule": ["right mid lung zone", "right upper lung zone (apical)"],
+    "Atelectasis": ["right lower lung zone / lung base"],
+    "Fracture": ["right osseous thoracic cage"],
     "Emphysema": ["bilateral lung fields"],
     "Fibrosis": ["bilateral lung fields"],
-    "Pleural Thickening": ["right apical pleural margin", "left apical pleural margin"],
+    "Pleural Thickening": ["right apical pleural margin"],
 }
+
+
+def _with_mirrored_sides(zones: list[str]) -> list[str]:
+    """Adds the left/right mirror of every lateral zone so fake CAD alerts are laterality-balanced."""
+    out: list[str] = []
+    for z in zones:
+        for cand in (z, _flip_laterality(z)):
+            if cand and cand not in out:
+                out.append(cand)
+    return out
+
+
 
 
 def canonicalize_label(raw_label: str) -> str | None:
@@ -438,6 +450,11 @@ def _flip_laterality(zone: str) -> str | None:
     tmp = re.sub(r"\bright\b", "__SIDE_SWAP__", zone, flags=re.IGNORECASE)
     tmp = re.sub(r"\bleft\b", "right", tmp, flags=re.IGNORECASE)
     return tmp.replace("__SIDE_SWAP__", "left")
+
+
+# Fake CAD alert zones: every lateral zone appears on BOTH sides (an unbalanced table taught the
+# model that right-sided alerts are more often false).
+_DISTRACTOR_ZONES: dict[str, list[str]] = {c: _with_mirrored_sides(z) for c, z in _DISTRACTOR_ZONES_BASE.items()}
 
 
 # =====================================================================
@@ -1248,12 +1265,21 @@ def load_chexpert_hf(
         pat_match = re.search(r"patient\d+", raw_path, flags=re.IGNORECASE)
         group_id = f"chexpert_{pat_match.group(0).lower()}" if pat_match else f"chexpert_{idx:06d}"
 
+        demographics: dict[str, Any] = {}
+        sex = str(row.get("Sex") or "").strip()
+        if sex in ("Male", "Female"):
+            demographics["sex"] = sex
+        try:
+            demographics["age"] = int(float(row.get("Age")))
+        except (TypeError, ValueError):
+            pass
         records.append({
             "source": "CheXpert",
             "group_id": group_id,
             "image_path": img_file,
             "findings": findings,
             "label_scope": sorted(scope),
+            "demographics": demographics,
         })
         if len(records) % 500 == 0:
             print(f"  [CheXpert] {len(records)} cached...", flush=True)
@@ -1644,9 +1670,10 @@ def split_records_by_group(
 
 def balance_records_against_normal_bias(
     records: list[dict[str, Any]],
-    max_normal_ratio: float = 0.20,
+    max_normal_ratio: float = 0.35,
     min_class_count: int = 300,
     seed: int = 42,
+    max_oversample: int = 3,
 ) -> list[dict[str, Any]]:
     """
     Rebalances training dataset to eradicate "Normal-biased" hallucination:
@@ -1672,8 +1699,11 @@ def balance_records_against_normal_bias(
     balanced = list(abnormal_recs)
     for canon, class_recs in by_class.items():
         if 0 < len(class_recs) < min_class_count:
-            needed = min_class_count - len(class_recs)
-            balanced.extend(rng.choices(class_recs, k=needed))
+            # Never repeat one image more than `max_oversample` times: a handful of rare-class images
+            # duplicated 50x get memorized (the model then "sees" that finding in look-alike images).
+            needed = min(min_class_count, len(class_recs) * max(1, max_oversample)) - len(class_recs)
+            if needed > 0:
+                balanced.extend(rng.choices(class_recs, k=needed))
 
     max_normals = max(1, int(len(balanced) * (max_normal_ratio / max(1e-5, 1.0 - max_normal_ratio))))
     if len(normal_recs) > max_normals:
@@ -1981,6 +2011,7 @@ def format_vlm_chat_sample_v3(
         "labels": [f["label"] for f in findings],
         "findings": [{"label": f["label"], "zone": f.get("zone"), "grounded": bool(f.get("grounded", True))} for f in findings],
         "non_diagnostic": bool(record.get("non_diagnostic")),
+        "demographics": record.get("demographics") or {},
         "mode": mode,
         "rejection_subtype": subtype,
         "cad_conditioned": mode != "pure",
@@ -2134,7 +2165,9 @@ def main() -> None:
     parser.add_argument("--vindr-csv", type=str, default=None, help="Path to VinDr-CXR train.csv.")
     parser.add_argument("--vindr-images", type=str, default=None, help="Path to VinDr-CXR images folder.")
     parser.add_argument("--custom-jsonl", type=str, default=None, help="Path to custom JSONL manifest.")
-    parser.add_argument("--max-normal-ratio", type=float, default=0.20, help="Max fraction of Normal studies.")
+    parser.add_argument("--max-normal-ratio", type=float, default=0.35,
+                        help="Max fraction of Normal studies (0.35: too few normals teaches the model to over-call findings).")
+    parser.add_argument("--max-oversample", type=int, default=3, help="Max times one image may be repeated when oversampling rare classes.")
     parser.add_argument("--min-class-count", type=int, default=300, help="Oversample target per etiology.")
     parser.add_argument("--val-ratio", type=float, default=0.10, help="Validation split fraction (leak-free).")
     parser.add_argument("--image-size", type=int, default=512, help="Cached RGB JPEG size.")
@@ -2226,6 +2259,7 @@ def main() -> None:
             max_normal_ratio=args.max_normal_ratio,
             min_class_count=args.min_class_count,
             seed=args.seed,
+            max_oversample=args.max_oversample,
         )
 
     # 2. Emit the training mix
@@ -2283,6 +2317,18 @@ def main() -> None:
         else:
             for lbl in s["labels"]:
                 class_counts[lbl] += 1
+
+    side_counts: Counter[str] = Counter()
+    for s_ in train_samples:
+        for f in s_.get("findings") or []:
+            if f.get("grounded") and f.get("zone"):
+                z = f["zone"].lower()
+                side_counts["bilateral" if "bilateral" in z else "right" if "right" in z else "left" if "left" in z else "midline"] += 1
+    if side_counts:
+        rl = side_counts["right"] + side_counts["left"]
+        print(f"[Dataset Builder] Grounded finding sides: {dict(side_counts)}")
+        if rl and max(side_counts["right"], side_counts["left"]) / rl > 0.62:
+            print("[Dataset Builder] WARNING: right/left findings are imbalanced (>62/38); expect a laterality bias.")
 
     total_train = max(1, len(train_samples))
     normal_pct = 100.0 * class_counts["Normal"] / total_train

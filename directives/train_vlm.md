@@ -61,7 +61,7 @@ python execution/build_rulebook_dataset.py \
   --padchest-gr \
   --chexpert-hf \
   --max-per-source 3000 \
-  --max-normal-ratio 0.22 \
+  --max-normal-ratio 0.35 \
   --min-class-count 250 \
   --out-dir ./.tmp/rulebook_dataset
 ```
