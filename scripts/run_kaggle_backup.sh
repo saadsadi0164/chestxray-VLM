@@ -387,6 +387,7 @@ stage_data() {
     SIIM_FLAGS=(--siim-full-dir "${SIIM_FULL_DIR}" --siim-exclude-manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl")
     S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0
               --chestx-det-official-dir "${CHESTXDET_DIR}" --source-val-ratio chestx-det=0
+              ${CHESTXDET_JSON:+--chestx-det-labels-json "${CHESTXDET_JSON}"}
               --fisabio-labels-dir "${FISABIO_LABELS_DIR}" --fisabio-images-dir "${FISABIO_IMAGES_DIR}"
               --source-val-ratio fisabio=0 --supplementary-out "${DATA_DIR}/supplementary_pneumonia.jsonl")
   fi

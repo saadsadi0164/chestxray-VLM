@@ -1778,11 +1778,15 @@ def load_siim_full_local(
     return records
 
 
+CHESTX_DET_TRAIN_JSON_SHA256 = "1de7dc214e1436e37868b0f035c1c000da3510ea86dac6621fe412d542eabd3c"  # Deepwise d82eb07
+
+
 def load_chestx_det_official(
     root: str | Path,
     img_cache_dir: str = "./.tmp/training_images",
     image_size: int = 512,
     vision_cache: bool = False,
+    labels_json: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """
     ChestX-Det TRAIN split from Deepwise's official release (ChestX_Det_train.json + train images; 3,025 NIH
@@ -1791,10 +1795,18 @@ def load_chestx_det_official(
     """
     from PIL import Image
 
+    import hashlib
+
     root_p = Path(root)
-    js = next(iter(sorted(root_p.rglob("ChestX_Det_train.json"))), None)
-    if js is None:
-        raise FileNotFoundError(f"ChestX-Det: ChestX_Det_train.json not under {root_p}")
+    if labels_json:
+        js = Path(labels_json)
+    else:
+        js = next(iter(sorted(p for p in root_p.rglob("*.json") if p.name.lower() == "chestx_det_train.json")), None)
+    if js is None or not js.is_file():
+        raise FileNotFoundError(f"ChestX-Det: ChestX_Det_train.json not under {root_p} (pass --chestx-det-labels-json)")
+    digest = hashlib.sha256(js.read_bytes()).hexdigest()
+    if digest != CHESTX_DET_TRAIN_JSON_SHA256:
+        raise ValueError(f"ChestX-Det: {js} is not the official Deepwise train labels (sha256 {digest})")
     items = json.loads(js.read_text(encoding="utf-8"))
     imgs = {p.name: p for p in root_p.rglob("*.png") if "test" not in {q.lower() for q in p.parts}}
     out_img_dir = Path(img_cache_dir) / "chestx_det_official"
@@ -2721,6 +2733,8 @@ def main() -> None:
     parser.add_argument("--max-siim-full", type=int, default=12000)
     parser.add_argument("--chestx-det-official-dir", default=None,
                         help="Study 4: Deepwise ChestX-Det release (ChestX_Det_train.json + train images); train split only.")
+    parser.add_argument("--chestx-det-labels-json", default=None,
+                        help="Study 4: ChestX_Det_train.json if it is not inside the image dataset (sha256-checked).")
     parser.add_argument("--fisabio-labels-dir", default=None,
                         help="Study 4: SIIM-FISABIO-RSNA COVID-19 competition folder (train_study_level.csv, train_image_level.csv).")
     parser.add_argument("--fisabio-images-dir", default=None, help="Study 4: images of that competition named by image id.")
@@ -2847,7 +2861,8 @@ def main() -> None:
                 exclude_image_ids=load_locked_siim_ids(args.siim_exclude_manifest), seed=args.seed))
         if args.chestx_det_official_dir:
             records.extend(load_chestx_det_official(args.chestx_det_official_dir, img_cache_dir=args.img_cache_dir,
-                                                    image_size=args.image_size, vision_cache=args.vision_cache))
+                                                    image_size=args.image_size, vision_cache=args.vision_cache,
+                                                    labels_json=args.chestx_det_labels_json))
         if args.fisabio_labels_dir:
             if not args.fisabio_images_dir:
                 raise SystemExit("--fisabio-labels-dir needs --fisabio-images-dir")

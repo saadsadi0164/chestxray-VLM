@@ -186,7 +186,20 @@ class TestMoreSources(unittest.TestCase):
                 {"file_name": "100.png", "syms": ["Cardiomegaly", "Diffuse Nodule"], "boxes": [], "polygons": []},
                 {"file_name": "101.png", "syms": [], "boxes": [], "polygons": []},
                 {"file_name": "200.png", "syms": ["Effusion"], "boxes": [], "polygons": []}]))
-            recs = b.load_chestx_det_official(d, img_cache_dir=str(root / "c"))
+            from unittest.mock import patch
+            import hashlib
+            sha = hashlib.sha256((d / "ChestX_Det_train.json").read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):  # not the official file -> refused
+                b.load_chestx_det_official(d, img_cache_dir=str(root / "c"))
+            # labels kept outside the image dataset (as on Kaggle), passed explicitly
+            ext = root / "labels" / "ChestX_Det_train.json"
+            ext.parent.mkdir()
+            ext.write_bytes((d / "ChestX_Det_train.json").read_bytes())
+            (d / "ChestX_Det_train.json").unlink()
+            with patch.object(b, "CHESTX_DET_TRAIN_JSON_SHA256", sha):
+                with self.assertRaises(FileNotFoundError):
+                    b.load_chestx_det_official(d, img_cache_dir=str(root / "c"))
+                recs = b.load_chestx_det_official(d, img_cache_dir=str(root / "c"), labels_json=ext)
             self.assertEqual([r["patient_id"] for r in recs], ["chestxdet_official_100", "chestxdet_official_101"])
             self.assertEqual({f["label"] for f in recs[0]["findings"]}, {"Cardiomegaly", "Nodule"})
             self.assertEqual(canonical_source(recs[0]["source"]), "ChestX-Det")

@@ -1024,6 +1024,7 @@ exit 0
                 env[k] = str(root / k)
             (root / "map.json").write_text("[]")
             env["RSNA_MAPPING_JSON"] = str(root / "map.json")
+            env["CHESTXDET_JSON"] = str(root / "ChestX_Det_train.json")
             res = self._run_stage("data", env)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             calls = self._read_recorded_calls(call_log)
@@ -1038,6 +1039,7 @@ exit 0
             self.assertTrue({"rsna=0", "chestx-det=0", "fisabio=0"} <=
                             {b[i + 1] for i, x in enumerate(b) if x == "--source-val-ratio"})
             self.assertEqual(b[b.index("--chestx-det-official-dir") + 1], env["CHESTXDET_DIR"])
+            self.assertEqual(b[b.index("--chestx-det-labels-json") + 1], env["CHESTXDET_JSON"])
             self.assertEqual(b[b.index("--fisabio-labels-dir") + 1], env["FISABIO_LABELS_DIR"])
             self.assertEqual(b[b.index("--fisabio-images-dir") + 1], env["FISABIO_IMAGES_DIR"])
             self.assertTrue(b[b.index("--supplementary-out") + 1].endswith("supplementary_pneumonia.jsonl"))
@@ -1063,6 +1065,7 @@ exit 0
             self.assertEqual(b3[b3.index("--max-chexpert") + 1], "50000")
             self.assertEqual(b3[b3.index("--chexpert-fresh-after-patient") + 1], "8024")
             self.assertNotIn("--rsna-dir", b3)
+            self.assertNotIn("--chestx-det-labels-json", b3)
             self.assertFalse(any(c and c[0] == "execution/quality_filter.py" for c in self._read_recorded_calls(call_log)))
             self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")
             env["STUDY"] = "5"
