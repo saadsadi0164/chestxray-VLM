@@ -34,7 +34,7 @@ if os.environ.get("BACKUP_MODEL_DIR"):
 
 
 def ui_analyze(
-    image: Image.Image | None,
+    image: str | None,
     sensitivity_mode: str,
     pipeline_mode: str,
     use_vlm: bool,
@@ -49,6 +49,7 @@ def ui_analyze(
             report, rows = backup.analyze(image)
             table = [[c, p, f"gate {g} / list {f}", s, "-"] for c, p, g, f, s in rows]
             return report, None, table
+        image = Image.open(image).convert("RGB")  # v3.1 pipeline: unchanged input (Gradio used to do this)
         mode_key = "pure_vlm" if "Pure VLM" in pipeline_mode else "audited"
         res = pipeline.analyze(
             image=image,
@@ -84,7 +85,8 @@ with gr.Blocks(title="ChestXStudio Clinical Workstation") as interface:
 
     with gr.Row():
         with gr.Column(scale=1):
-            image_input = gr.Image(type="pil", label="1. Upload Frontal Chest X-Ray (PA or AP)")
+            # filepath, not "pil": Gradio's PIL conversion turns 12/16-bit X-rays into saturated 8-bit RGB.
+            image_input = gr.Image(type="filepath", label="1. Upload Frontal Chest X-Ray (PA or AP)")
             pipeline_radio = gr.Radio(
                 choices=[
                     "Audited Hybrid (4-Model CAD + SmolVLM LoRA - Recommended)",

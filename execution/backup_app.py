@@ -41,6 +41,15 @@ def _status(probabilities: dict[str, float], thresholds: dict[str, Any], cls: st
     return [cls, f"{probabilities[cls]:.3f}", fmt(gate), fmt(finding), status]
 
 
+def non_diagnostic_reason(image) -> str | None:
+    """Same quality rules as the training filter (STUDY4_PREREG.md rule 5); None = usable image."""
+    if isinstance(image, (str, Path)):
+        from execution.quality_filter import image_quality
+
+        return image_quality(str(image))[1]
+    return None  # in-memory images are checked by the caller's loader
+
+
 class BackupVisionReporter:
     def __init__(self, model_dir: str | Path, device: str = "cpu"):
         from execution.vision_core import load_vision_core  # heavy import only when the backup is used
@@ -55,6 +64,11 @@ class BackupVisionReporter:
         self.device = device
 
     def analyze(self, image) -> tuple[str, list[list[str]]]:
+        """`image`: a file path (keeps 12/16-bit X-rays intact) or a PIL image."""
+        reason = non_diagnostic_reason(image)
+        if reason:
+            return (f"NON-DIAGNOSTIC IMAGE ({reason}): the image is unreadable, blank or washed out, so no findings "
+                    "are reported. Please upload the original frontal chest X-ray."), []
         res = detect_findings(self.model, image, self.thresholds, device=self.device)
         listed = {f["label"] for f in res["findings"]}
         rows = [_status(res["probabilities"], self.thresholds, c, listed)

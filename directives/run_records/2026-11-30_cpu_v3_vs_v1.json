@@ -1,0 +1,136 @@
+{
+  "run": "2026-11-30 CPU stopgap, SmolVLM-500M + rulebook v3, 1 epoch, 2707 train samples",
+  "branch": "claude/blissful-gates-ymudh7",
+  "decision": "NOT promoted (more hallucinating studies than baseline)",
+  "promotion_rule": "candidate F1 > baseline F1 AND studies_with_hallucination <= baseline",
+  "scorer": "execution/compare_adapters.py (same negation-aware matcher for both; FP only on verified-absent classes)",
+  "studies": 80,
+  "trainer_audit_metrics": {
+    "pure_eval_samples": 30.0,
+    "pure_rulebook_compliance": 0.26666666666666666,
+    "pure_label_precision": 0.11797752808988764,
+    "pure_label_recall": 0.5675675675675675,
+    "pure_label_f1": 0.19534883720930232,
+    "pure_abnormal_sensitivity": 0.55,
+    "pure_abnormal_normal_bias": 0.0,
+    "pure_normal_specificity": 0.0,
+    "pure_laterality_accuracy": 0.4,
+    "bias_recall_age_40to64": 0.75,
+    "bias_recall_age_65plus": 0.6666666666666666,
+    "bias_recall_side_left": 0.6,
+    "bias_recall_side_right": 0.3333333333333333,
+    "bias_recall_source_CheXpert": 0.6875,
+    "bias_recall_source_ChestX": 0.7142857142857143,
+    "bias_recall_source_SIIM": 0.0,
+    "cad_reject_samples": 15.0,
+    "cad_false_alert_rejection": 0.4,
+    "cad_missed_finding_recovery": 0.5384615384615384,
+    "non_diagnostic_samples": 10.0,
+    "non_diagnostic_detection": 0.0
+  },
+  "baseline": {
+    "adapter": "./chestxray_smolvlm_lora",
+    "summary": {
+      "studies": 80.0,
+      "precision": 0.6666666666666666,
+      "recall": 0.025974025974025976,
+      "f1": 0.05,
+      "hallucinations_per_study": 0.0125,
+      "studies_with_hallucination": 0.0125,
+      "abnormal_studies_with_any_hit": 0.04081632653061224,
+      "rulebook_format_compliance": 0.0
+    },
+    "hallucinations_by_class": {
+      "Pneumothorax": 1
+    },
+    "recall_by_class": {
+      "Atelectasis": "0/6",
+      "Cardiomegaly": "0/4",
+      "Consolidation": "0/10",
+      "Edema": "0/1",
+      "Effusion": "0/13",
+      "Emphysema": "0/1",
+      "Fracture": "0/2",
+      "Lung Lesion": "1/1",
+      "Lung Opacity": "1/8",
+      "Mass": "0/3",
+      "Pleural Thickening": "0/2",
+      "Pneumothorax": "0/20",
+      "Support Devices": "0/6"
+    },
+    "normal_studies_with_hallucination": "1/31"
+  },
+  "candidate": {
+    "adapter": "./chestxray_smolvlm_lora_v3_cpu (not in git: lost the comparison)",
+    "summary": {
+      "studies": 80.0,
+      "precision": 0.65625,
+      "recall": 0.5454545454545454,
+      "f1": 0.5957446808510638,
+      "hallucinations_per_study": 0.275,
+      "studies_with_hallucination": 0.15,
+      "abnormal_studies_with_any_hit": 0.4897959183673469,
+      "rulebook_format_compliance": 0.3125
+    },
+    "hallucinations_by_class": {
+      "Effusion": 11,
+      "Fracture": 3,
+      "Cardiomegaly": 2,
+      "Consolidation": 2,
+      "Support Devices": 2,
+      "Mass": 1,
+      "Nodule": 1
+    },
+    "recall_by_class": {
+      "Atelectasis": "6/6",
+      "Cardiomegaly": "1/4",
+      "Consolidation": "10/10",
+      "Edema": "0/1",
+      "Effusion": "8/13",
+      "Emphysema": "0/1",
+      "Fracture": "0/2",
+      "Lung Lesion": "1/1",
+      "Lung Opacity": "8/8",
+      "Mass": "0/3",
+      "Pleural Thickening": "2/2",
+      "Pneumothorax": "0/20",
+      "Support Devices": "6/6"
+    },
+    "normal_studies_with_hallucination": "4/31"
+  },
+  "train_label_counts_pure_mode": {
+    "Effusion": 413,
+    "NORMAL": 337,
+    "Pneumothorax": 328,
+    "Support Devices": 315,
+    "Lung Opacity": 282,
+    "Consolidation": 224,
+    "Edema": 145,
+    "Atelectasis": 100,
+    "Fracture": 95,
+    "Cardiomegaly": 92,
+    "Pleural Thickening": 80,
+    "Fibrosis": 72,
+    "Enlarged Cardiomediastinum": 67,
+    "Calcification": 61,
+    "Lung Lesion": 56,
+    "Emphysema": 53,
+    "Nodule": 51,
+    "Pneumonia": 30,
+    "Mass": 20
+  },
+  "train_mode_counts": {
+    "cad_incomplete": 281,
+    "pure": 1469,
+    "cad_aligned": 357,
+    "cad_reject": 600
+  },
+  "train_source_counts": {
+    "SIIM-Pneumothorax-train": 709,
+    "ChestX-Det-train": 1008,
+    "CheXpert": 911,
+    "synthetic-non-diagnostic-noise": 26,
+    "synthetic-non-diagnostic-uniform": 26,
+    "synthetic-non-diagnostic-patch_shuffle": 27
+  }
+}

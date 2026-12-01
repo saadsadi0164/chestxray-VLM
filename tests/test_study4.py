@@ -164,3 +164,18 @@ class TestFindingConfidence(unittest.TestCase):
         self.assertEqual(st["precision_per_finding"]["Edema"], 1.0)
         self.assertEqual(st["precision_per_finding"]["Pneumonia"], 0.0)
         self.assertEqual(st["precision_listed_deciding_findings"], 0.5)
+
+
+class TestAppNonDiagnostic(unittest.TestCase):
+    def test_blank_or_broken_uploads_are_refused(self):
+        from PIL import Image as _Image
+        from execution.backup_app import non_diagnostic_reason
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _Image.fromarray(np.full((64, 64), 128, np.uint8)).save(d / "blank.png")
+            (d / "broken.png").write_bytes(b"x")
+            a16 = np.random.default_rng(1).integers(2000, 60000, (64, 64)).astype(np.uint16)
+            _Image.fromarray(a16).save(d / "xray16.png")
+            self.assertEqual(non_diagnostic_reason(str(d / "blank.png")), "blank_low_std")
+            self.assertEqual(non_diagnostic_reason(d / "broken.png"), "unreadable")
+            self.assertIsNone(non_diagnostic_reason(str(d / "xray16.png")))
