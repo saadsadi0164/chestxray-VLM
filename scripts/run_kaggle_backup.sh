@@ -799,7 +799,7 @@ stage_cleanup() {
     fi
   done
   if [[ -d "${DATA_DIR}" ]]; then
-    find "${DATA_DIR}" -maxdepth 1 \( -name '*.pre_dedup' -o -name '*.pre_valtwin' \) -type f -print -delete
+    find "${DATA_DIR}" -maxdepth 1 \( -name '*.pre_dedup' -o -name '*.pre_valtwin' -o -name '*.pre_quality' \) -type f -print -delete
   fi
   du -sh "${WORK}" 2>/dev/null || true
 }
@@ -833,8 +833,15 @@ stage_restore() {
   mkdir -p "${WORK}"
   for d in "${dirs[@]}"; do
     if [[ -d "${PREV_DIR}/${d}" ]]; then
-      cp -a "${PREV_DIR}/${d}" "${WORK}/${d}"
-      echo "Restored ${PREV_DIR}/${d} -> ${WORK}/${d}"
+      if [[ "${d}" == "vision_images" ]]; then
+        # The image cache is read-only after the data stage and can exceed half of Kaggle's 20 GB working disk
+        # (Study 4: ~16 GB), so it is linked, not copied. Dataset paths (WORK/vision_images/...) still resolve.
+        ln -s "${PREV_DIR}/${d}" "${WORK}/${d}"
+        echo "Linked ${PREV_DIR}/${d} -> ${WORK}/${d} (read-only image cache, not copied)"
+      else
+        cp -a "${PREV_DIR}/${d}" "${WORK}/${d}"
+        echo "Restored ${PREV_DIR}/${d} -> ${WORK}/${d}"
+      fi
     fi
   done
 

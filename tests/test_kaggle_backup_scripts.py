@@ -401,6 +401,7 @@ class TestKaggleBackupScripts(unittest.TestCase):
             self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + res_ok.stdout)
             self.assertTrue((Path(env["TRAIN_DIR"]) / "vision_core.pt").is_file())
             self.assertTrue(restored_img_path.is_file())
+            self.assertTrue((Path(env["WORK"]) / "vision_images").is_symlink())  # linked, not copied
 
             # Second restore refuses existing target without modifying anything
             res_second = self._run_stage("restore", env)
