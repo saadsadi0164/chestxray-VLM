@@ -345,3 +345,59 @@ class TestStudy4BuildEndToEnd(unittest.TestCase):
             res = validate_and_split_inputs(out / "train.jsonl", out / "val.jsonl", root / "excl.json",
                                             write_outputs=False)
             self.assertTrue(res["val_calib_records"])
+
+
+class TestReviewFixes(unittest.TestCase):
+    """Fixes from the independent Study 4 review (2026-12-02)."""
+
+    def test_prune_and_supplementary_quality(self):
+        from execution.quality_filter import prune_images, quality_filter
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            img = d / "cache"
+            img.mkdir()
+            for n in ("a", "b", "s", "orphan"):
+                Image.fromarray(np.random.default_rng(len(n) + ord(n[0])).integers(20, 230, (32, 32)).astype(np.uint8)).save(img / f"{n}.png")
+            Image.fromarray(np.full((32, 32), 128, np.uint8)).save(img / "s_blank.png")
+            row = lambda n, src="CheXpert": {"source": src, "image_path": str(img / f"{n}.png"),  # noqa: E731
+                                             "labels": [], "patient_id": n}
+            (d / "train.jsonl").write_text(json.dumps(row("a")) + "\n")
+            (d / "val.jsonl").write_text(json.dumps(row("b")) + "\n")
+            (d / "supplementary_pneumonia.jsonl").write_text(
+                json.dumps(dict(row("s", "RSNA-Pneumonia"), study_id="x1")) + "\n"
+                + json.dumps(dict(row("s_blank", "RSNA-Pneumonia"), study_id="x2")) + "\n")
+            rep = quality_filter(d, workers=1)
+            self.assertEqual(list(rep["dropped_supplementary_images"].values()), ["blank_low_std"])
+            self.assertEqual(len((d / "supplementary_pneumonia.jsonl").read_text().splitlines()), 1)
+            res = prune_images(d, img)
+            self.assertEqual(sorted(p.name for p in img.iterdir()), ["a.png", "b.png", "s.png"])
+            self.assertEqual(res["deleted_unreferenced_images"], 2)
+
+    def test_siim_blank_rle_and_dicom_over_png(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "siim"
+            _png(d / "png" / "9.9.1.png", 90)
+            _png(d / "masks" / "9.9.2.png", 255)  # a mask PNG is never taken for the X-ray
+            _png(d / "png" / "9.9.2.png", 60)
+            (d / "train-rle.csv").write_text("ImageId,EncodedPixels\n9.9.1,\n9.9.2,-1\n")
+            recs = b.load_siim_full_local(d, img_cache_dir=str(root / "c"))
+            self.assertEqual(len(recs), 2)
+            self.assertTrue(all(r.get("siim_negative") for r in recs))
+
+    def test_chestx_det_under_a_test_named_ancestor_and_empty_match(self):
+        import hashlib
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "test" / "cxdet"  # an ancestor called "test" must not hide the images
+            _png(root / "train" / "1.png")
+            js = Path(tmp) / "ChestX_Det_train.json"
+            js.write_text(json.dumps([{"file_name": "1.png", "syms": []}]))
+            sha = hashlib.sha256(js.read_bytes()).hexdigest()
+            with patch.object(b, "CHESTX_DET_TRAIN_JSON_SHA256", sha):
+                self.assertEqual(len(b.load_chestx_det_official(root, img_cache_dir=str(Path(tmp) / "c"),
+                                                                labels_json=js)), 1)
+                js.write_text(json.dumps([{"file_name": "2.png", "syms": []}]))
+            with patch.object(b, "CHESTX_DET_TRAIN_JSON_SHA256", hashlib.sha256(js.read_bytes()).hexdigest()):
+                with self.assertRaises(RuntimeError):
+                    b.load_chestx_det_official(root, img_cache_dir=str(Path(tmp) / "c"), labels_json=js)

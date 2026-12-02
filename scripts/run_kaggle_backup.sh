@@ -371,6 +371,9 @@ stage_data() {
   echo "NIH ChestX-ray14 release: ${NIH_DIR}"
   # Study 4 data additions (STUDY4_PREREG.md): RSNA radiologist labels on NIH images + full SIIM training set.
   local -a SIIM_FLAGS=(--siim-pneumo)
+  # RSNA rows are NIH patients too: a flagged RSNA image removes that whole NIH patient (Study 4).
+  local -a STUDY4_EXPAND=()
+  if [[ "${STUDY}" == "4" ]]; then STUDY4_EXPAND=(--expand-patient-source rsna); fi
   local -a S4_FLAGS=()
   if [[ "${STUDY}" == "4" ]]; then
     local missing=""
@@ -387,9 +390,24 @@ stage_data() {
     SIIM_FLAGS=(--siim-full-dir "${SIIM_FULL_DIR}" --siim-exclude-manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl")
     S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0
               --chestx-det-official-dir "${CHESTXDET_DIR}" --source-val-ratio chestx-det=0
-              ${CHESTXDET_JSON:+--chestx-det-labels-json "${CHESTXDET_JSON}"}
               --fisabio-labels-dir "${FISABIO_LABELS_DIR}" --fisabio-images-dir "${FISABIO_IMAGES_DIR}"
               --source-val-ratio fisabio=0 --supplementary-out "${DATA_DIR}/supplementary_pneumonia.jsonl")
+    if [[ -n "${CHESTXDET_JSON:-}" ]]; then
+      S4_FLAGS+=(--chestx-det-labels-json "${CHESTXDET_JSON}")
+    fi
+    # Fail in minutes, not hours: the label files every Study 4 loader needs must exist before streaming starts.
+    local f
+    for f in "${RSNA_DIR}:stage_2_detailed_class_info.csv" "${SIIM_FULL_DIR}:train-rle.csv" \
+             "${FISABIO_LABELS_DIR}:train_study_level.csv" "${FISABIO_LABELS_DIR}:train_image_level.csv"; do
+      if [[ -z "$(find -L "${f%%:*}" -name "${f##*:}" -print -quit 2>/dev/null)" ]]; then
+        echo "ERROR: STUDY=4 input ${f%%:*} has no ${f##*:}" >&2
+        return 1
+      fi
+    done
+    if [[ -z "${CHESTXDET_JSON:-}" && -z "$(find -L "${CHESTXDET_DIR}" -iname 'ChestX_Det_train.json' -print -quit 2>/dev/null)" ]]; then
+      echo "ERROR: ChestX-Det train labels not found; set CHESTXDET_JSON (see KAGGLE_BACKUP_RUNBOOK.md)" >&2
+      return 1
+    fi
   fi
 
   # Study 2: NIH patients with a (near-)twin of any locked-test image are excluded up front (whole patient).
@@ -438,8 +456,8 @@ stage_data() {
   run_with_timeout "${build_limit}" "${PYTHON_BIN}" execution/build_rulebook_dataset.py \
     --padchest-gr \
     --chexpert-hf \
-    "${SIIM_FLAGS[@]}" \
-    "${S4_FLAGS[@]}" \
+    ${SIIM_FLAGS[@]+"${SIIM_FLAGS[@]}"} \
+    ${S4_FLAGS[@]+"${S4_FLAGS[@]}"} \
     --max-per-source 3500 \
     --exclude-patients-json "${excl_dir}/train_exclusion_patient_ids.json" \
     --format-version v3 \
@@ -461,7 +479,7 @@ stage_data() {
     --max-chexpert "${MAX_CHEXPERT}" \
     --max-padchest 10000 \
     --chexpert-u-ones "${U_ONES}" \
-    "${PARENT_FLAG[@]}" \
+    ${PARENT_FLAG[@]+"${PARENT_FLAG[@]}"} \
     --defer-chexpert-u-ones \
     --chexpert-fresh-after-patient "${CHEXPERT_FRESH_AFTER_PATIENT}" \
     --img-cache-dir "${IMG_DIR}" \
@@ -505,7 +523,7 @@ print(f"Before removal: exact duplicate matches: {exact}, near-duplicate candida
   "${PYTHON_BIN}" execution/remove_test_duplicates.py \
     --report "${DATA_DIR}/test_duplicate_check.json" \
     --data-dir "${DATA_DIR}" \
-    --expand-patient-source nih
+    --expand-patient-source nih ${STUDY4_EXPAND[@]+"${STUDY4_EXPAND[@]}"}
 
   "${PYTHON_BIN}" execution/verify_locked_testset.py \
     --check-duplicates \
@@ -535,7 +553,7 @@ if exact > 0 or near > 0:
   # twin of one are removed from training (validation is never changed).
   local -a twin_train=(--train-source NIH-CXR14)
   [[ "${STUDY}" == "4" ]] && twin_train+=(--train-source RSNA --train-source ChestX-Det)
-  "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM "${twin_train[@]}"
+  "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM ${twin_train[@]+"${twin_train[@]}"}
   if [[ ! -s "${DATA_DIR}/val_twin_removed.json" ]]; then
     echo "ERROR: the validation-twin check did not write ${DATA_DIR}/val_twin_removed.json" >&2
     return 1
@@ -548,6 +566,8 @@ if exact > 0 or near > 0:
       echo "ERROR: the quality filter did not write ${DATA_DIR}/quality_filter.json" >&2
       return 1
     fi
+    # Free disk: delete cached images no split references (dropped NIH/SIIM-negative/filtered rows).
+    "${PYTHON_BIN}" execution/quality_filter.py --data-dir "${DATA_DIR}" --prune-images "${IMG_DIR}"
   fi
 
   du -sh "${IMG_DIR}" 2>/dev/null | awk '{print "[Disk] image cache " $1}' || true

@@ -1729,8 +1729,13 @@ def load_siim_full_local(
     with open(rle_csv, newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh, skipinitialspace=True):
             keys = {k.strip(): v for k, v in r.items()}
-            rles[str(keys["ImageId"]).strip()].append(str(keys.get("EncodedPixels", "-1")).strip())
-    files = {p.stem: p for p in root_p.rglob("*") if p.suffix.lower() in (".dcm", ".png")}
+            code = str(keys.get("EncodedPixels") or "-1").strip()
+            rles[str(keys["ImageId"]).strip()].append("-1" if code.lower() in ("", "nan", "none") else code)
+    files: dict[str, Path] = {}
+    for p in sorted(root_p.rglob("*")):  # DICOM wins over a PNG of the same id (e.g. a mask)
+        if p.suffix.lower() == ".dcm" or (p.suffix.lower() == ".png" and p.stem not in files
+                                           and "mask" not in str(p.relative_to(root_p)).lower()):
+            files[p.stem] = p
     excluded = exclude_image_ids or set()
     ids = sorted(i for i in rles if i in files and i not in excluded)
     n_excl = sum(1 for i in rles if i in excluded)
@@ -1808,7 +1813,8 @@ def load_chestx_det_official(
     if digest != CHESTX_DET_TRAIN_JSON_SHA256:
         raise ValueError(f"ChestX-Det: {js} is not the official Deepwise train labels (sha256 {digest})")
     items = json.loads(js.read_text(encoding="utf-8"))
-    imgs = {p.name: p for p in root_p.rglob("*.png") if "test" not in {q.lower() for q in p.parts}}
+    imgs = {p.name: p for p in root_p.rglob("*.png")
+            if "test" not in {q.lower() for q in p.relative_to(root_p).parts[:-1]}}
     out_img_dir = Path(img_cache_dir) / "chestx_det_official"
     out_img_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
@@ -1825,6 +1831,8 @@ def load_chestx_det_official(
         records.append({"source": "ChestX-Det-official", "patient_id": f"chestxdet_official_{stem}",
                         "group_id": f"chestxdet_official_{stem}", "image_path": img_file,
                         "findings": [{"label": c, "zone": PATHOLOGY_ONTOLOGY[c]["default_zone"]} for c in labels]})
+    if items and not records:
+        raise RuntimeError(f"ChestX-Det: none of the {len(items)} labelled train images was found under {root_p}")
     print(f"[Loader] ChestX-Det official train: {len(items)} labelled, loaded {len(records)} "
           f"({sum(1 for r in records if not r['findings'])} normal)", flush=True)
     return records

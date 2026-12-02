@@ -121,6 +121,16 @@ writing any dataset: NIH patients with both NIH and RSNA images were refused as 
 Fix (20985aa): such patients are allowed when every source involved is training-only, and stay wholly in
 training. No data, labels, model or result was produced or seen; the data stage is re-run from scratch.
 
+2026-12-02 independent review (second AI, read-only) - adopted without changing any Study 4 rule:
+runner works on older bash; Study 4 label files are checked before streaming; a flagged RSNA image removes the
+whole NIH patient (as for NIH); unreferenced cached images are deleted after the quality filter (disk);
+the supplementary set gets the unreadable/blank checks and its evaluation skips (and counts) unreadable images;
+SIIM rows with an empty mask code are negatives and DICOM is preferred over same-named PNGs; ChestX-Det loading
+fails loudly if no image matches. Known limitations, disclosed rather than changed: ChestX-Det images are NIH
+radiographs renumbered without NIH patient ids, so patient-level exclusion cannot reach them (image-level
+duplicate and twin checks still apply); the normal-ratio balancing keeps far fewer than the ~6,000 RSNA normals
+quoted in rule 4 (the build log reports the actual count); ChestX-Det normals only negate ChestX-Det's own classes.
+
 ## Order of stages
 data (STUDY=4) -> train -> calibrate -> recalibrate (rule 1) -> Claude reviews `vision_calib_2s` with the owner
 -> test once, only if `PASS_VALIDATION`. `vision_calib_2s/go_no_go_calibrated.json` decides.

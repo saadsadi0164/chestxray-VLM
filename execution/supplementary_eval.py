@@ -73,9 +73,16 @@ def main(argv: list[str] | None = None) -> int:
     model, _ = load_vision_core(Path(args.train_output_dir) / "vision_core.pt", device=device)
     thr = load_thresholds(Path(args.calib_dir) / "thresholds.json")
     rows = [json.loads(x) for x in Path(args.manifest).read_text(encoding="utf-8").splitlines() if x.strip()]
-    reported = {r["study_id"]: [f["label"] for f in detect_findings(model, r["image_path"], thr, device=device)["findings"]]
-                for r in rows}
-    res = {"report_only": True, "n_studies": len(rows), "metrics": summarize(rows, reported)}
+    reported, failed = {}, []
+    for r in rows:
+        try:
+            reported[r["study_id"]] = [f["label"] for f in
+                                       detect_findings(model, r["image_path"], thr, device=device)["findings"]]
+        except Exception as exc:  # noqa: BLE001 - one unreadable image must not lose the whole check
+            failed.append({"study_id": r["study_id"], "error": f"{type(exc).__name__}: {exc}"[:200]})
+    scored = [r for r in rows if r["study_id"] in reported]
+    res = {"report_only": True, "n_studies": len(scored), "n_failed_images": len(failed), "failed": failed[:50],
+           "metrics": summarize(scored, reported)}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     for k, v in res["metrics"].items():

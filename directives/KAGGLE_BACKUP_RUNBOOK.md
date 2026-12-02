@@ -270,24 +270,31 @@ With this method, **each session is run via `Save Version -> Save & Run All (Com
 3. **Session 3 (Calibration)**: attach the completed training version's output, run `STAGE=restore` + `STAGE=calibrate` via **Save & Run All (Commit)**. Send calibration files to Claude and wait for approval.
 4. **Session 4 (One-Time Locked Test — only after Claude approves)**: attach the calibration version's output (keeping `chestxray-locked-testset` and `chestxray-v31-outputs` attached), run `STAGE=restore` + `STAGE=test` **once** via **Save & Run All (Commit)**, then download the saved outputs (`vision_test/`, `vision_calib/`, `vision_train/`, `logs/`).
 
-## Study 4 (only if Study 3 ends without SHIP_BACKUP; `directives/STUDY4_PREREG.md`)
-Same cells and stages as Study 3, with `STUDY=4` in front of every stage command, e.g.
-`!cd /kaggle/working/code && STUDY=4 STAGE=data bash scripts/run_kaggle_backup.sh`. Before the data stage,
-`CHEXPERT_FRESH_AFTER_PATIENT` must be set to the value recorded in `STUDY4_PREREG.md` (taken from Study 3's
-data log). Study 4 also needs three inputs (the data stage refuses without them):
-- `RSNA_DIR`: attach the Kaggle competition "RSNA Pneumonia Detection Challenge" (accept its rules first); the
-  folder holding `stage_2_train_labels.csv` and `stage_2_detailed_class_info.csv`.
-- `RSNA_MAPPING_JSON`: the "Mapping of the RSNA dataset to the original NIH dataset" JSON from RSNA's challenge
-  page, uploaded as a private Kaggle dataset.
-- `SIIM_FULL_DIR`: attach the Kaggle dataset `jesperdramsch/siim-acr-pneumothorax-segmentation-data`
-  (`train-rle.csv` + DICOM images) and point to its folder.
-- `CHESTXDET_DIR`: attach `mathurinache/chestxdetdataset` (needs `ChestX_Det_train.json` + train images).
-- `FISABIO_LABELS_DIR`: attach the competition "SIIM-FISABIO-RSNA COVID-19 Detection" (accept its rules); the
-  folder with `train_study_level.csv` and `train_image_level.csv`.
-- `FISABIO_IMAGES_DIR`: attach `xhlulu/siim-covid19-resized-to-512px-png` (images named by image id).
-After the locked test, `vision_test/supplementary_pneumonia.json` holds the report-only pneumonia check.
-The data stage then runs the quality filter (`quality_filter.json` in the dataset folder lists what was dropped). `STUDY=4` adds rule 2 and the extra U-Ones at the data stage and rule 1 (`two_stage_f1_parent_v1`)
-at `recalibrate`; `test` then uses `STUDY4_PREREG.md` as the decision rule. Start from empty work folders.
+## Study 4 (`directives/STUDY4_PREREG.md`; Study 3 ended SHIP_NEITHER)
+Study 4 does NOT use the single-session Cell B above. `STUDY=4` fixes `CHEXPERT_FRESH_AFTER_PATIENT=15810` and
+75,000 CheXpert studies itself. It runs in sessions:
+
+**Inputs** (the data stage checks them, and their label files, before streaming anything):
+- `RSNA_DIR`: competition "RSNA Pneumonia Detection Challenge" (accept its rules) - `stage_2_detailed_class_info.csv`.
+- `RSNA_MAPPING_JSON`: RSNA's "Mapping of the RSNA dataset to the original NIH dataset" JSON, uploaded as a private dataset.
+- `SIIM_FULL_DIR`: dataset `jesperdramsch/siim-acr-pneumothorax-segmentation-data` (`train-rle.csv` + DICOM).
+- `CHESTXDET_DIR`: dataset `mathurinache/chestxdetdataset` (images). Its Kaggle copy has no label file:
+  `CHESTXDET_JSON` = `ChestX_Det_train.json` downloaded from Deepwise's GitHub at commit d82eb07 (sha256-checked).
+- `FISABIO_LABELS_DIR`: competition "SIIM-FISABIO-RSNA COVID-19 Detection" (accept its rules).
+- `FISABIO_IMAGES_DIR`: dataset `xhlulu/siim-covid19-resized-to-512px-png`.
+
+**Session 1 (CPU is enough):** `STUDY=4` with `STAGE=check`, then `STAGE=data`. Save the version. The data stage
+also runs the quality filter (`quality_filter.json`), deletes cached images no split uses (`[Prune]`), and writes
+`supplementary_pneumonia.jsonl` (held-out patients, report-only).
+
+**Session 2 (GPU):** attach session 1's output and set `PREV_DIR` to it; then `STUDY=4` with `STAGE=restore`
+(the image cache is linked, not copied), `train`, `calibrate`, `recalibrate`. `calibrate` exits 1 when the
+single-threshold rule fails; that result is report-only, so continue to `recalibrate` as long as
+`vision_calib/val_calib_probabilities.jsonl` exists. `vision_calib_2s/go_no_go_calibrated.json` decides.
+
+**Session 3 (only if `vision_calib_2s` says PASS_VALIDATION and Claude has reviewed it with the owner):**
+`STUDY=4 STAGE=restore` then `STUDY=4 STAGE=test`. Download `vision_test/` (including
+`supplementary_pneumonia.json`), `vision_calib/`, `vision_calib_2s/` and `logs/`.
 
 ## App: backup report mode
 `BACKUP_MODEL_DIR=<folder with vision_core.pt, thresholds.json[, go_no_go_calibrated.json]> python app.py`

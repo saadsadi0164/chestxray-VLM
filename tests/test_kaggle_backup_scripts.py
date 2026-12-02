@@ -1025,6 +1025,14 @@ exit 0
                 env[k] = str(root / k)
             (root / "map.json").write_text("[]")
             env["RSNA_MAPPING_JSON"] = str(root / "map.json")
+            res = self._run_stage("data", env)  # folders exist but label files are missing -> refused early
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("has no stage_2_detailed_class_info.csv", res.stdout + res.stderr)
+            for k, f in (("RSNA_DIR", "stage_2_detailed_class_info.csv"), ("SIIM_FULL_DIR", "train-rle.csv"),
+                         ("FISABIO_LABELS_DIR", "train_study_level.csv"), ("FISABIO_LABELS_DIR", "train_image_level.csv")):
+                (root / k / f).write_text("x\n")
+            (root / "map.json").write_text("[]")
+            env["RSNA_MAPPING_JSON"] = str(root / "map.json")
             env["CHESTXDET_JSON"] = str(root / "ChestX_Det_train.json")
             res = self._run_stage("data", env)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
@@ -1046,7 +1054,11 @@ exit 0
             self.assertTrue(b[b.index("--supplementary-out") + 1].endswith("supplementary_pneumonia.jsonl"))
             tw = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"][0]
             self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA", "ChestX-Det"])
-            self.assertEqual(len([c for c in calls if c and c[0] == "execution/quality_filter.py"]), 1)
+            qf = [c for c in calls if c and c[0] == "execution/quality_filter.py"]
+            self.assertEqual(len(qf), 2)
+            self.assertIn("--prune-images", qf[1])
+            dup = [c for c in calls if c and c[0] == "execution/remove_test_duplicates.py"][0]
+            self.assertEqual([dup[i + 1] for i, x in enumerate(dup) if x == "--expand-patient-source"], ["nih", "rsna"])
             self.assertEqual(b[b.index("--chexpert-u-ones") + 1],
                              "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum")
             self.assertEqual(b.count("--parent-ecm-from-cardiomegaly"), 1)

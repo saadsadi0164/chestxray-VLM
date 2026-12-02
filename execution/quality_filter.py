@@ -152,6 +152,17 @@ def quality_filter(data_dir: str | Path, workers: int | None = None) -> dict[str
            "dropped_images": n_drop, "dropped_fraction": n_drop / max(1, n_img), "reasons": dict(sorted(reasons.items())),
            "dropped_train_images": dict(sorted(drop_tr.items())),
            "dropped_val_images": {p: bad[p] for p in va_paths if p in bad}}
+    # The report-only supplementary pneumonia set gets the Q1/Q2 checks too, so the after-test check never stops
+    # on a broken image.
+    sp_p = d / "supplementary_pneumonia.jsonl"
+    if sp_p.is_file():
+        supp = _read(sp_p)
+        sp_bad = {p: why for p, why in _pmap(image_quality, sorted({str(r["image_path"]) for r in supp}), workers)
+                  if why}
+        rep["supplementary_rows_before"] = len(supp)
+        rep["dropped_supplementary_images"] = dict(sorted(sp_bad.items()))
+        sp_p.with_name(sp_p.name + ".pre_quality").write_text(sp_p.read_text(encoding="utf-8"), encoding="utf-8")
+        _write(sp_p, [r for r in supp if str(r["image_path"]) not in sp_bad])
     for p in (tr_p, va_p):
         p.with_name(p.name + ".pre_quality").write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
     _write(tr_p, new_train)
@@ -160,11 +171,40 @@ def quality_filter(data_dir: str | Path, workers: int | None = None) -> dict[str
     return rep
 
 
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
+
+
+def prune_images(data_dir: str | Path, img_dir: str | Path) -> dict[str, Any]:
+    """Deletes cached images under `img_dir` that no split file references (frees Kaggle disk)."""
+    d, root = Path(data_dir), Path(img_dir).resolve()
+    keep: set[str] = set()
+    for name in ("train.jsonl", "val.jsonl", "supplementary_pneumonia.jsonl"):
+        p = d / name
+        if p.is_file():
+            keep |= {str(Path(r["image_path"]).resolve()) for r in _read(p)}
+    if not keep:
+        raise RuntimeError("No referenced images found; refusing to prune")
+    gone, freed = 0, 0
+    for f in root.rglob("*"):
+        if f.is_file() and f.suffix.lower() in IMAGE_SUFFIXES and str(f.resolve()) not in keep:
+            freed += f.stat().st_size
+            f.unlink()
+            gone += 1
+    return {"referenced_images": len(keep), "deleted_unreferenced_images": gone, "freed_bytes": freed}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Study 4 data-quality filter (unreadable/blank images, label conflicts).")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--prune-images", default=None,
+                    help="Only delete cached images under this folder that no split references, then exit.")
     args = ap.parse_args(argv)
+    if args.prune_images:
+        res = prune_images(args.data_dir, args.prune_images)
+        print(f"[Prune] {res['deleted_unreferenced_images']} unreferenced cached images deleted "
+              f"({res['freed_bytes'] / 1e9:.2f} GB freed; {res['referenced_images']} referenced)", flush=True)
+        return 0
     rep = quality_filter(args.data_dir, args.workers)
     print(f"[Quality] dropped {rep['dropped_images']} of {rep['train_images'] + rep['val_images']} images "
           f"({100 * rep['dropped_fraction']:.2f}%): {rep['reasons']}", flush=True)
