@@ -116,6 +116,11 @@ validation probabilities (development data): macro 0.611 (rule 1), 0.638 (rule 2
 false alarm / normal bias. Weakest findings at t = 2.4: Pneumonia 0.11, Consolidation 0.40, Atelectasis 0.60,
 Pneumothorax 0.63 - the targets of rules 3-6.
 
+2026-12-02: the first Study 4 data run (CPU, commit 4d8f513) stopped at the train/validation split before
+writing any dataset: NIH patients with both NIH and RSNA images were refused as "spanning several sources".
+Fix (20985aa): such patients are allowed when every source involved is training-only, and stay wholly in
+training. No data, labels, model or result was produced or seen; the data stage is re-run from scratch.
+
 ## Order of stages
 data (STUDY=4) -> train -> calibrate -> recalibrate (rule 1) -> Claude reviews `vision_calib_2s` with the owner
 -> test once, only if `PASS_VALIDATION`. `vision_calib_2s/go_no_go_calibrated.json` decides.
