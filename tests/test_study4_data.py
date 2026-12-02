@@ -31,7 +31,7 @@ def _fake_nih(root: Path, names_pids: list[tuple[str, str]]) -> None:
             w.writerow([n, "No Finding", 0, pid, "PA"])
     (root / "train_val_list.txt").write_text("\n".join(n for n, _ in names_pids) + "\n")
     for i, (n, _) in enumerate(names_pids):
-        _png(root / "images" / n, 40 + 10 * i)
+        _png(root / "images" / n, 40 + (7 * i) % 200)
 
 
 class TestRsna(unittest.TestCase):
@@ -242,3 +242,106 @@ class TestMoreSources(unittest.TestCase):
         self.assertEqual(m["all: pneumonia sensitivity"]["rate"], 1.0)
         self.assertEqual(m["RSNA-Pneumonia: false alarm on normal radiographs"]["rate"], 1.0)
         self.assertNotIn("FISABIO-COVID: false alarm on normal radiographs", m)
+
+
+class TestStudy4BuildEndToEnd(unittest.TestCase):
+    """Runs the real dataset build (main) with every Study 4 flag the Kaggle runner passes, on small fixtures,
+    including NIH patients that also have RSNA images (the case that stopped the first Kaggle data run)."""
+
+    def test_main_with_all_study4_sources(self):
+        import hashlib
+        import sys
+        import types
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = np.random.default_rng(0)
+
+            def pil(seed):
+                return Image.fromarray(np.random.default_rng(seed).integers(20, 230, (96, 96)).astype(np.uint8))
+            rows = []
+            for p in range(1, 41):
+                lab = {"No Finding": 3} if p % 3 == 0 else {"Edema": 3, "Cardiomegaly": 1 if p % 2 else 3,
+                                                            "Atelectasis": 1, "No Finding": 2}
+                rows.append({"Frontal/Lateral": 0, "Path": f"patient{p:05d}/study1", "image": pil(p), **lab})
+            fake_datasets = types.SimpleNamespace(load_dataset=lambda *_a, **_kw: rows)
+
+            nih = root / "nih"
+            nih.mkdir()
+            # second images of NIH patients 1-12 stay NIH-labelled: those patients then have NIH and RSNA images
+            names = [(f"{i:08d}_000.png", str(i)) for i in range(1, 13)] + [(f"{i:08d}_001.png", str(i)) for i in range(1, 13)]
+            _fake_nih(nih, names)
+            rsna = root / "rsna"
+            rsna.mkdir()
+            with open(rsna / "stage_2_detailed_class_info.csv", "w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["patientId", "class"])
+                for i in range(1, 13):
+                    w.writerow([f"r{i}", "Lung Opacity" if i % 2 else "Normal"])
+            (rsna / "stage_2_train_labels.csv").write_text("patientId,x,y,width,height,Target\n")
+            (root / "map.json").write_text(json.dumps(
+                [{"img_id": f"{i:08d}_000.png", "subset_img_id": f"r{i}"} for i in range(1, 13)]))
+            siim = root / "siim"
+            for i in range(1, 9):
+                _png(siim / "png" / f"1.2.{i}.png", 30 + 20 * i, size=64)
+            (siim / "train-rle.csv").write_text("ImageId, EncodedPixels\n" + "".join(
+                f"1.2.{i}, {'100 50' if i % 2 else '-1'}\n" for i in range(1, 9)))
+            cx = root / "cxdet"
+            for i in range(5):
+                _png(cx / "train_data" / "train" / f"{100 + i}.png", 40 + 30 * i)
+            cx_json = root / "ChestX_Det_train.json"
+            cx_json.write_text(json.dumps([{"file_name": f"{100 + i}.png", "syms": ["Effusion"] if i % 2 else []}
+                                           for i in range(5)]))
+            fl, fi = root / "fis_lab", root / "fis_img"
+            fl.mkdir()
+            (fl / "train_study_level.csv").write_text(
+                "id,Negative for Pneumonia,Typical Appearance,Indeterminate Appearance,Atypical Appearance\n"
+                + "".join(f"s{i}_study,{int(i % 2 == 0)},{int(i % 2 == 1)},0,0\n" for i in range(1, 7)))
+            (fl / "train_image_level.csv").write_text("id,boxes,label,StudyInstanceUID\n" + "".join(
+                f"i{i}_image,,,s{i}\n" for i in range(1, 7)))
+            for i in range(1, 7):
+                _png(fi / f"i{i}.png", 25 + 25 * i)
+            out = root / "out"
+            argv = ["build_rulebook_dataset.py", "--chexpert-hf", "--siim-full-dir", str(siim),
+                    "--rsna-dir", str(rsna), "--rsna-mapping-json", str(root / "map.json"),
+                    "--source-val-ratio", "rsna=0", "--chestx-det-official-dir", str(cx),
+                    "--chestx-det-labels-json", str(cx_json), "--source-val-ratio", "chestx-det=0",
+                    "--fisabio-labels-dir", str(fl), "--fisabio-images-dir", str(fi),
+                    "--source-val-ratio", "fisabio=0", "--supplementary-out", str(out / "supplementary_pneumonia.jsonl"),
+                    "--format-version", "v3", "--max-normal-ratio", "0.20", "--min-class-count", "1",
+                    "--no-strict-min-class", "--image-size", "512", "--vision-cache", "--siim-train-negatives",
+                    "--max-oversample-factor", "5", "--val-ratio", "0.10", "--source-val-ratio", "padchest=0.25",
+                    "--source-val-ratio", "nih=0", "--source-val-ratio", "chexpert-fresh=0.15",
+                    "--nih-root", str(nih), "--max-nih", "20", "--max-chexpert", "40",
+                    "--chexpert-u-ones", "Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum",
+                    "--parent-ecm-from-cardiomegaly", "--defer-chexpert-u-ones",
+                    "--chexpert-fresh-after-patient", "10", "--img-cache-dir", str(root / "cache"),
+                    "--out-dir", str(out)]
+            sha = hashlib.sha256(cx_json.read_bytes()).hexdigest()
+            with patch.dict(sys.modules, {"datasets": fake_datasets}), patch.object(sys, "argv", argv), \
+                    patch.object(b, "CHESTX_DET_TRAIN_JSON_SHA256", sha), \
+                    patch.object(b, "SUPPLEMENTARY_FRACTION", 0.25):
+                b.main()
+            train = [json.loads(x) for x in (out / "train.jsonl").read_text().splitlines()]
+            val = [json.loads(x) for x in (out / "val.jsonl").read_text().splitlines()]
+            srcs = {canonical_source(r["source"]) for r in train}
+            self.assertTrue({"CheXpert", "NIH-CXR14", "RSNA", "SIIM", "ChestX-Det", "FISABIO"} <= srcs, srcs)
+            self.assertFalse({"RSNA", "NIH-CXR14", "ChestX-Det", "FISABIO"} & {canonical_source(r["source"]) for r in val})
+            tr_p = {str(r["patient_id"]) for r in train}
+            self.assertFalse(tr_p & {str(r["patient_id"]) for r in val})
+            supp = [json.loads(x) for x in (out / "supplementary_pneumonia.jsonl").read_text().splitlines()]
+            self.assertTrue(supp)
+            self.assertFalse({r["patient_id"] for r in supp} & tr_p)
+
+            # The runner's next steps on the same folder: twin removal, quality filter, preflight validation.
+            from execution.quality_filter import quality_filter
+            from execution.remove_val_twins import remove_val_twins
+            from execution.vision_data import validate_and_split_inputs
+            remove_val_twins(out, ("SIIM",), ("NIH-CXR14", "RSNA", "ChestX-Det"), workers=1)
+            rep = quality_filter(out, workers=1)
+            self.assertLess(rep["dropped_fraction"], 0.10)
+            (root / "excl.json").write_text(json.dumps(["heldout_patient_x"]))
+            res = validate_and_split_inputs(out / "train.jsonl", out / "val.jsonl", root / "excl.json",
+                                            write_outputs=False)
+            self.assertTrue(res["val_calib_records"])

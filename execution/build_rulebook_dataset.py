@@ -2197,14 +2197,23 @@ def split_records_by_group(
         return list(records), list(records)
 
     if source_val_ratio:
+        def _ratio(fam: str) -> float:
+            return float(source_val_ratio.get(fam, val_ratio))
+
         fam_of = {gid: _split_family(grouped[gid][0]) for gid in group_ids}
         mixed = [gid for gid in group_ids if len({_split_family(r) for r in grouped[gid]}) > 1]
-        if mixed:
-            raise ValueError(f"Patient groups span several sources, cannot split per source: {mixed[:3]}")
+        # A patient whose images come from several sources (Study 4: RSNA labels on NIH images of the same NIH
+        # patients) is allowed only when every one of those sources is training-only; the whole patient then stays
+        # in training, so no patient can straddle the split.
+        bad = [gid for gid in mixed if any(_ratio(_split_family(r)) != 0.0 for r in grouped[gid])]
+        if bad:
+            raise ValueError(f"Patient groups span several sources, cannot split per source: {bad[:3]}")
+        for gid in mixed:
+            fam_of[gid] = "__training_only__"
         val_gids = set()
         for fam in sorted(set(fam_of.values())):
             fam_ids = [gid for gid in group_ids if fam_of[gid] == fam]
-            ratio = float(source_val_ratio.get(fam, val_ratio))
+            ratio = 0.0 if fam == "__training_only__" else _ratio(fam)
             if not 0.0 <= ratio < 1.0:
                 raise ValueError(f"source val ratio for {fam} must be in [0, 1), got {ratio}")
             if ratio == 0.0 or not fam_ids:
