@@ -152,3 +152,17 @@ Study 2 false-alarm rates): pass probability 0.37 (Study 2 two-stage, weak findi
 is now the main risk. These are estimates, not results. Rule 4 changes training data only and is not in these numbers: it targets
 Pneumothorax (about 4x the SIIM examples), Lung Opacity, Consolidation and Pneumonia (about 6,000
 radiologist-read opacity cases) and false alarms (about 6,000 radiologist-read normals).
+
+
+## Outcome (recorded 2026-12-07; append-only)
+Study 4 FAILED validation; the locked test was NOT run (SHIP_NEITHER). Data commit 6e07274 (session 1, CPU),
+training/calibration commit bee7bd4 (session 2, 2x T4, 469 min, best epoch 5). Validation AUROC 0.823 select /
+0.826 calib (Study 3: 0.836 / 0.818).
+- Single threshold (report-only): no t meets all limits.
+- Deciding two-stage + parent rule (`vision_calib_2s`): FAIL, no feasible t. Replayed from the saved
+  probabilities: the first t meeting false alarm <= 0.18 is t = 2.5 (FA 0.157, NB 0.084), where the 10-finding
+  macro is 0.634 vs the required 0.67 (Study 3 with the same rule: 0.605).
+- Per finding at t = 2.5 (Study 3 in brackets): Lung Opacity 0.86 (0.84), ECM 0.56 (0.37), Pneumothorax 0.75
+  (0.63), Edema 0.80 (0.72), Support Devices 0.91 (0.90), Cardiomegaly 0.58 (0.66), Atelectasis 0.51 (0.58),
+  Effusion 0.81 (0.82), Consolidation 0.40 (0.40), Pneumonia 0.17 (0.11; 99 CheXpert-labelled cases).
+- CheXpert per-class AUROC (val_calib): Atelectasis 0.68, Lung Opacity 0.70, Consolidation 0.75, Pneumonia 0.76.
