@@ -1,6 +1,7 @@
 """
-Study 4 research app: RAD-DINO Vision Core + calibrated thresholds + template report, with heatmaps.
-Does not load the older v3.1 CAD/SmolVLM pipeline in app.py.
+ChestXStudio research app (Study 4 model): one headline, up to three findings in plain words with how often
+each was right in testing, one image with an outline of the area behind the selected finding, one warning,
+and everything else under "More details". Does not load the older v3.1 pipeline in app.py.
 
     BACKUP_MODEL_DIR=~/Desktop/results-2/study4_app python3 app_backup.py
 """
@@ -16,120 +17,141 @@ import gradio as gr
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from execution.backup_app import BackupVisionReporter  # noqa: E402
 
-FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
-C = {"bg": "#16181d", "card": "#1f232b", "line": "#2e3440", "text": "#e8eaed", "muted": "#9aa3af",
-     "red": "#ef4444", "amber": "#f59e0b", "green": "#22c55e", "blue": "#60a5fa"}
+MAX_MAIN = 3
+WARNING = "This research tool can miss problems and can flag healthy lungs, so please show your X-ray to a doctor."
+NOTHING = "Nothing flagged does not mean your X-ray is normal."
+URGENT = ("Possible collapsed lung. This can be urgent: if you have chest pain or trouble breathing, "
+          "get medical help now.")
+OUTLINE_NOTE = ("Yellow outline: approximate area where the tool found the most evidence. "
+                "It is not an exact outline of a problem.")
+SPREAD_NOTE = "No single area stands out for this one; the signal is spread across the image."
+F = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+MUTED = "color:#b8c0cc"
+CSS = "footer{display:none !important}"
 
 
-def _pct(v):
-    return "n/a" if v is None else f"{round(100 * v)}%"
+def in_ten(p):
+    """0.73 -> 'about 7 in 10'; None -> None."""
+    if p is None:
+        return None
+    return f"about {max(1, min(9, round(10 * p)))} in 10"
 
 
-def _bar(v, colour):
-    w = 0 if v is None else max(2, round(100 * v))
-    return (f"<div style='background:{C['line']};border-radius:4px;height:6px;width:100%;margin-top:4px'>"
-            f"<div style='background:{colour};width:{w}%;height:6px;border-radius:4px'></div></div>")
+def dots(p):
+    n = 0 if p is None else max(1, min(9, round(10 * p)))
+    return ("<span style='letter-spacing:2px;font-size:13px'>" + "<span style='color:#e8eaed'>&#9679;</span>" * n
+            + "<span style='color:#3a404b'>&#9679;</span>" * (10 - n) + "</span>")
 
 
-def _finding_card(it, accent):
-    zone = html.escape(it.get("zone") or "location not localised")
-    return (f"<div style='background:{C['card']};border:1px solid {C['line']};border-left:4px solid {accent};"
-            f"border-radius:10px;padding:12px 14px;margin:8px 0'>"
-            f"<div style='display:flex;justify-content:space-between;align-items:baseline'>"
-            f"<span style='font-size:17px;font-weight:600;color:{C['text']}'>{html.escape(it['label'])}</span>"
-            f"<span style='color:{C['muted']};font-size:13px'>score {it['score']:.2f}</span></div>"
-            f"<div style='color:{C['muted']};font-size:13px;margin-top:2px'>{zone} &middot; "
-            f"{html.escape(it['certainty'])}</div>"
-            f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:8px;font-size:12px;"
-            f"color:{C['muted']}'>"
-            f"<div>Caught when present: <b style='color:{C['text']}'>{_pct(it['sensitivity'])}</b>"
-            f"{_bar(it['sensitivity'], C['blue'])}</div>"
-            f"<div>Right when listed: <b style='color:{C['text']}'>{_pct(it['precision'])}</b>"
-            f"{_bar(it['precision'], C['green'] if (it['precision'] or 0) >= 0.5 else C['amber'])}</div>"
-            f"</div></div>")
+def split(full):
+    return full["findings"][:MAX_MAIN], full["findings"][MAX_MAIN:] + full["low_reliability"]
 
 
-def render_summary(full: dict) -> str:
-    out = [f"<div style='{FONT}color:{C['text']}'>"]
+def headline(main, weak):
+    if main:
+        return f"The tool flagged {len(main)} thing{'s' if len(main) > 1 else ''} worth asking a doctor about."
+    if weak:
+        return "The tool found only weak signals (see More details)."
+    return "The tool did not flag any of the things it checks for."
+
+
+def render_main(full) -> str:
     if full.get("non_diagnostic"):
-        out.append(f"<div style='background:#3b1d1d;border:1px solid {C['red']};border-radius:10px;padding:14px'>"
-                   f"{html.escape(full['non_diagnostic'])}</div></div>")
-        return "".join(out)
-    if full.get("header"):
-        out.append(f"<div style='background:#2d2410;border:1px solid {C['amber']};border-radius:10px;padding:10px 14px;"
-                   f"font-size:13px;color:#fcd34d'>{html.escape(full['header'].strip('[]'))}</div>")
-    for line in full.get("critical", []):
-        out.append(f"<div style='background:#3b1d1d;border:1px solid {C['red']};border-radius:10px;padding:12px 14px;"
-                   f"margin-top:10px;font-weight:600;color:#fecaca'>&#9888; {html.escape(line)}</div>")
-    if full["findings"]:
-        out.append(f"<h3 style='margin:16px 0 4px'>Findings ({len(full['findings'])})</h3>")
-        out += [_finding_card(it, C["red"] if it["label"] == "Pneumothorax" else C["blue"]) for it in full["findings"]]
-    if full["low_reliability"]:
-        out.append(f"<h3 style='margin:16px 0 0'>Low-reliability suggestions ({len(full['low_reliability'])})</h3>"
-                   f"<div style='color:{C['muted']};font-size:12px'>Listed by the model but right less than 30% of "
-                   f"the time in testing. Treat as prompts to look, not findings.</div>")
-        out += [_finding_card(it, C["amber"]) for it in full["low_reliability"]]
-    if not full["findings"] and not full["low_reliability"]:
-        out.append(f"<div style='background:{C['card']};border:1px solid {C['line']};border-left:4px solid "
-                   f"{C['green']};border-radius:10px;padding:14px;margin-top:12px'>No abnormality identified among "
-                   f"the evaluated findings. This does not exclude disease.</div>")
-    notes = "".join(f"<li style='margin:3px 0'>{html.escape(n)}</li>" for n in full.get("notes", []))
-    out.append(f"<ul style='color:{C['muted']};font-size:12px;margin-top:14px;padding-left:18px'>{notes}</ul>")
-    out.append(f"<div style='color:{C['muted']};font-size:11px'>Reliability figures: out-of-fold test on 4,080 "
-               f"held-out validation studies (mostly hospital ICU/inpatient X-rays); real-world precision is lower "
-               f"where disease is rarer.</div></div>")
+        return (f"<div style='{F}font-size:17px'>This image could not be read as a chest X-ray. "
+                f"Please upload the original frontal chest X-ray.</div>")
+    main, weak = split(full)
+    out = [f"<div style='{F}'>"]
+    if any(i["label"] == "Pneumothorax" for i in main + weak):
+        out.append(f"<div style='background:#3b1d1d;border-left:4px solid #ef4444;padding:10px 12px;"
+                   f"border-radius:8px;margin-bottom:12px;color:#fecaca'>{html.escape(URGENT)}</div>")
+    out.append(f"<div style='font-size:20px;font-weight:600;margin-bottom:10px'>{headline(main, weak)}</div>")
+    for it in main:
+        out.append(f"<div style='padding:10px 0;border-top:1px solid #2e3440'>"
+                   f"<div style='font-size:17px'>{html.escape(it['plain'])} "
+                   f"<span style='{MUTED};font-size:12px'>({html.escape(it['label'])})</span></div>"
+                   f"<div style='{MUTED};font-size:13px;margin-top:3px'>{dots(it['precision'])}&nbsp; "
+                   f"Right {in_ten(it['precision'])} times when flagged in testing</div></div>")
+    if not main:
+        out.append(f"<div style='{MUTED};font-size:14px'>{NOTHING}</div>")
+    out.append(f"<div style='{MUTED};font-size:13px;margin-top:14px'>{html.escape(WARNING)}</div></div>")
+    return "".join(out)
+
+
+def render_details(full) -> str:
+    if full.get("non_diagnostic"):
+        return ""
+    main, weak = split(full)
+    out = [f"<div style='{F}font-size:13px'>"]
+    if weak:
+        out.append("<b>Weaker signals</b> (often wrong in testing, or not measured):<ul>")
+        for it in weak:
+            r = in_ten(it["precision"])
+            out.append(f"<li>{html.escape(it['plain'])} ({html.escape(it['label'])}): "
+                       f"{'right ' + r + ' times' if r else 'reliability not measured'}</li>")
+        out.append("</ul>")
+    out.append("<b>Limits</b><ul>" + "".join(f"<li>{html.escape(n)}</li>" for n in full.get("notes", [])) + "</ul>")
+    out.append(f"<div style='{MUTED}'>{html.escape(full.get('header', ''))}</div></div>")
     return "".join(out)
 
 
 def build_ui(reporter) -> gr.Blocks:
-    thr = reporter.thresholds
-    gate = thr["gate"] if "rule" in thr else thr
-    classes = sorted(c for c, v in gate.items() if v is not None)
+    def show(cls, outline=True, ctx=None):
+        if not cls or ctx is None:
+            return None, ""
+        base, ov, spread = reporter.outline_for(cls, ctx)
+        if base is None:
+            return None, ""
+        if spread or ov is None:
+            return base, SPREAD_NOTE
+        return (ov if outline else base), OUTLINE_NOTE
 
     def run(path):
         if not path:
-            return ("<div style='color:#9aa3af'>Upload a frontal chest X-ray, then press Analyze.</div>",
-                    [], None, "", [])
+            return ("<div style='color:#9aa3af'>Upload a frontal chest X-ray to start.</div>",
+                    gr.update(choices=[], value=None, visible=False), None, "", "", "", [], None)
         full = reporter.analyze_full(path)
-        gallery = [(img, f"{cap} - heatmap") for img, cap in full["overlays"]]
-        return render_summary(full), gallery, None, full["text"], full["rows"]
+        main, weak = split(full)
+        choices = [(i["plain"], i["label"]) for i in main]  # weak signals stay in More details
+        first = choices[0][1] if choices else None
+        ctx = full.get("outline_ctx")
+        img, cap = show(first, True, ctx) if first else (None, "")
+        return (render_main(full), gr.update(choices=choices, value=first, visible=bool(choices)), img, cap,
+                render_details(full), full["text"], full["rows"], ctx)
 
-    def any_map(cls):
-        return reporter.overlay_for(cls) if cls else None
-
-    with gr.Blocks(title="ChestXStudio - research model") as demo:
-        gr.HTML(f"<div style='{FONT}padding:6px 0 2px'><span style='font-size:26px;font-weight:700'>ChestXStudio"
-                f"</span><span style='margin-left:10px;padding:3px 10px;border-radius:999px;background:#2d2410;"
-                f"color:#fcd34d;font-size:12px;vertical-align:middle'>Research model &middot; not validated</span>"
-                f"<div style='color:#9aa3af;font-size:13px;margin-top:4px'>Frontal chest X-ray &rarr; findings, "
-                f"how reliable each one is, and where the model is looking.</div></div>")
+    old_gradio = int(gr.__version__.split(".")[0]) < 6  # Gradio < 6 takes css on Blocks, 6+ in launch()
+    with gr.Blocks(title="ChestXStudio", **({"css": CSS} if old_gradio else {})) as demo:
+        state = gr.State(None)  # per-user outline context
+        gr.HTML(f"<div style='{F}'><span style='font-size:24px;font-weight:700'>ChestXStudio</span>"
+                f"<span style='{MUTED};font-size:13px;margin-left:10px'>research tool &middot; not for diagnosis"
+                f"</span></div>")
         with gr.Row(equal_height=False):
-            with gr.Column(scale=4):
-                upload = gr.File(label="Chest X-ray (PNG, JPG or DICOM)", type="filepath",
+            with gr.Column(scale=1):
+                upload = gr.File(label="Upload a chest X-ray (PNG, JPG or DICOM)", type="filepath",
                                  file_types=[".png", ".jpg", ".jpeg", ".dcm", ".dicom"])
-                go = gr.Button("Analyze", variant="primary", size="lg")
-                gallery = gr.Gallery(label="Heatmaps: where the evidence for each finding is strongest",
-                                     columns=2, height=440, object_fit="contain", show_label=True)
-                with gr.Row():
-                    pick = gr.Dropdown(choices=classes, value=None, label="Heatmap for any finding", scale=2)
-                    single = gr.Image(label="Selected heatmap", type="pil", height=300, scale=3)
-                gr.HTML("<div style='color:#9aa3af;font-size:12px'>Red/yellow = strongest evidence, blue = weak. "
-                        "Heatmaps show what drove the score; they are not validated outlines of disease.</div>")
-            with gr.Column(scale=5):
-                summary = gr.HTML("<div style='color:#9aa3af'>Upload a frontal chest X-ray, then press Analyze."
-                                  "</div>")
-                with gr.Accordion("Full report text", open=False):
-                    report = gr.Textbox(show_label=False, lines=16)
-                with gr.Accordion("All scores and thresholds", open=False):
-                    table = gr.Dataframe(headers=["Finding", "Score", "Strict threshold", "Listing threshold",
-                                                  "Status"], wrap=True)
-        outs = [summary, gallery, single, report, table]
-        go.click(run, inputs=upload, outputs=outs)
-        upload.upload(run, inputs=upload, outputs=outs)
-        pick.change(any_map, inputs=pick, outputs=single)
+                image = gr.Image(show_label=False, type="pil", height=460, interactive=False)
+                caption = gr.Markdown("")
+            with gr.Column(scale=1):
+                main = gr.HTML("<div style='color:#9aa3af'>Upload a frontal chest X-ray to start.</div>")
+                pick = gr.Radio(label="Show on the image", choices=[], visible=False)
+                outline = gr.Checkbox(value=True, label="Show outline")
+                with gr.Accordion("More details", open=False):
+                    details = gr.HTML("")
+                    with gr.Accordion("For researchers", open=False):
+                        report = gr.Textbox(label="Template report (what the model is scored on)", lines=8)
+                        table = gr.Dataframe(headers=["Finding", "Score", "Strict thr.", "Listing thr.", "Status"],
+                                             label="All scores", wrap=True)
+        upload.change(run, inputs=upload, outputs=[main, pick, image, caption, details, report, table, state])
+        pick.change(show, inputs=[pick, outline, state], outputs=[image, caption])
+        outline.change(show, inputs=[pick, outline, state], outputs=[image, caption])
     return demo
+
+
+def launch(demo, **kw):
+    if int(gr.__version__.split(".")[0]) >= 6:
+        kw["css"] = CSS
+    demo.launch(server_name="127.0.0.1", **kw)
 
 
 if __name__ == "__main__":
     model_dir = os.path.expanduser(os.environ.get("BACKUP_MODEL_DIR", "~/Desktop/results-2/study4_app"))
-    build_ui(BackupVisionReporter(model_dir)).launch(server_name="127.0.0.1")
+    launch(build_ui(BackupVisionReporter(model_dir)))

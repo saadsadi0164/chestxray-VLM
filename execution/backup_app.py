@@ -39,6 +39,93 @@ _CMAP_STOPS = np.array([0.0, 0.35, 0.6, 0.8, 1.0])
 _CMAP_RGB = np.array([[40, 60, 200], [0, 190, 230], [120, 230, 90], [255, 210, 0], [235, 40, 30]], dtype=np.float32)
 
 
+# Plain-language names (report table; MedlinePlus wording where available; needs clinician review).
+PLAIN_NAMES = {
+    "Support Devices": "Medical tubes or devices visible", "Effusion": "Fluid around the lung",
+    "Pneumothorax": "Air outside the lung (collapsed lung)", "Lung Opacity": "Hazy or cloudy area in the lung",
+    "Cardiomegaly": "Heart looks larger than usual", "Edema": "Extra fluid in the lungs",
+    "Enlarged Cardiomediastinum": "Middle of the chest looks wider than usual",
+    "Atelectasis": "Part of the lung not fully inflated", "Consolidation": "Dense, filled-in area of lung",
+    "Pneumonia": "Possible lung infection pattern", "Fracture": "Possible broken bone",
+    "Lung Lesion": "Spot or lump in the lung", "Nodule": "Small spot in the lung", "Mass": "Larger lump in the chest",
+    "Aortic Enlargement": "Main blood vessel (aorta) looks wider", "Calcification": "Calcium deposits",
+    "ILD": "Scarring-type pattern in the lungs", "Pleural Thickening": "Thickened lining around the lung",
+    "Emphysema": "Over-inflated lungs", "Fibrosis": "Lung scarring", "Hernia": "Hernia near the diaphragm",
+    "Infiltration": "Patchy area in the lung", "Lung Cavity": "Hollow area in the lung",
+    "Lung Cyst": "Air-filled sac in the lung", "Mediastinal Shift": "Middle of the chest pushed to one side",
+}
+SHARE_TARGET = 0.5      # outline = fewest patches carrying 50% of the spatial score (fixed, not tuned)
+SPREAD_FRACTION = 0.25  # needing > 25% of the image for half the score = no focused area -> no outline
+MAX_REGIONS = 3         # more separate pieces than this = scattered -> no outline
+OUTLINE_RGB = (255, 196, 0)
+
+
+def evidence_region(map_logits: np.ndarray, valid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, float]:
+    """
+    Region that carries the spatial score. The spatial score is logsumexp(map) (LSE, r = 1), whose derivative per
+    patch is softmax(map): each patch's exact share of that score, on an absolute footing (no per-image min-max).
+    Returns (share grid, boolean region grid, region fraction of valid patches). Patches in the letterbox padding
+    (`valid` False) are excluded. Components carrying < 15% of the region's share are dropped (stray specks).
+    """
+    from scipy import ndimage
+
+    m = np.asarray(map_logits, dtype=np.float64)
+    valid = np.ones_like(m, dtype=bool) if valid is None else valid
+    z = np.where(valid, m, -np.inf)
+    e = np.exp(z - z[valid].max())
+    share = e / e.sum()
+    order = np.argsort(share, axis=None)[::-1]
+    cum = np.cumsum(share.flat[order])
+    k = int(np.searchsorted(cum, SHARE_TARGET) + 1)
+    region = np.zeros(m.shape, dtype=bool)
+    region.flat[order[:k]] = True
+    frac = float(k / max(1, valid.sum()))  # concentration, measured before any clean-up
+    lab, n = ndimage.label(region, structure=np.ones((3, 3)))
+    tot = share[region].sum()
+    kept = 0
+    for i in range(1, n + 1):
+        if share[lab == i].sum() < 0.15 * tot:
+            region[lab == i] = False
+        else:
+            kept += 1
+    if kept == 0 or kept > MAX_REGIONS:  # scattered evidence (or nothing left after clean-up): no meaningful area
+        frac = 1.0
+    return share, region, frac
+
+
+def evidence_outline(model_rgb: Image.Image, map_logits: np.ndarray, letterbox_wh: tuple[int, int]
+                     ) -> tuple[Image.Image, Image.Image, bool]:
+    """(plain image, outlined image or None when no single area stands out, spread flag), cropped to anatomy."""
+    from PIL import ImageFilter
+
+    from execution.vision_core import letterbox_crop_box
+
+    size = model_rgb.size[0]
+    g = np.asarray(map_logits).shape[0]
+    w, h = letterbox_wh
+    top, bottom, left, right = letterbox_crop_box(w, h, size) if w != h else (0, size, 0, size)
+    # a grid patch is valid if its centre lies inside the unpadded anatomy
+    c = (np.arange(g) + 0.5) * size / g
+    valid = ((c[:, None] >= top) & (c[:, None] < bottom)) & ((c[None, :] >= left) & (c[None, :] < right))
+    _, region, frac = evidence_region(map_logits, valid)
+    base = model_rgb.convert("RGB").crop((left, top, right, bottom))
+    if frac > SPREAD_FRACTION:
+        return base, None, True
+    mask = Image.fromarray((region * 255).astype(np.uint8)).resize((size, size), Image.BILINEAR)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=size / g * 0.6))
+    cut = min(128, max(1, int(np.asarray(mask).max()) // 2))  # relative cut keeps a one-patch focus visible
+    mask = mask.point(lambda v: 255 if v >= cut else 0)
+    mask = mask.crop((left, top, right, bottom))
+    edge = np.asarray(mask.filter(ImageFilter.MaxFilter(5)), dtype=bool) & ~np.asarray(
+        mask.filter(ImageFilter.MinFilter(5)), dtype=bool)
+    inside = np.asarray(mask, dtype=bool)
+    arr = np.asarray(base, dtype=np.float32).copy()
+    col = np.array(OUTLINE_RGB, dtype=np.float32)
+    arr[inside] = arr[inside] * 0.82 + col * 0.18
+    arr[edge] = col
+    return base, Image.fromarray(arr.astype(np.uint8)), False
+
+
 def heatmap_overlay(model_rgb: Image.Image, map_logits: np.ndarray, letterbox_wh: tuple[int, int],
                     alpha_max: float = 0.55) -> Image.Image:
     """
@@ -169,7 +256,7 @@ class BackupVisionReporter:
 
     def analyze_full(self, image, maps: bool = True) -> dict[str, Any]:
         """Text + table (as `analyze`) plus structured parts for the UI: header, critical lines, findings with
-        certainty and out-of-fold reliability, and heatmap overlays for each listed finding."""
+        certainty and out-of-fold reliability, and "outline_ctx" (model image, letterbox size, maps) for outlines."""
         reason = non_diagnostic_reason(image)
         if reason:
             msg = (f"NON-DIAGNOSTIC IMAGE ({reason}): the image is unreadable, blank or washed out, so no findings "
@@ -198,11 +285,12 @@ class BackupVisionReporter:
         for f in res["findings"]:
             c = f["label"]
             rel = (self.reliability.get("per_finding") or {}).get(c) or {}
-            items.append({"label": c, "zone": display_zone(c, f.get("zone")), "score": res["probabilities"][c],
+            items.append({"label": c, "plain": PLAIN_NAMES.get(c, c), "zone": display_zone(c, f.get("zone")), "score": res["probabilities"][c],
                           "certainty": CERTAINTY_WORDS[tiers[c]], "sensitivity": rel.get("sensitivity"),
                           "precision": rel.get("precision"),
-                          "low_reliability": rel.get("precision") is not None
-                          and rel["precision"] < LOW_RELIABILITY_PRECISION})
+                          # main view only for findings with a measured precision >= 0.30; the rest go to details
+                          "low_reliability": rel.get("precision") is None
+                          or rel["precision"] < LOW_RELIABILITY_PRECISION})
         overlays, maps_out = [], res.get("spatial_maps") or {}
         if maps_out:
             from execution.vision_core import get_letterbox_meta, preprocess_to_rgb_image
@@ -210,17 +298,24 @@ class BackupVisionReporter:
             model_rgb = preprocess_to_rgb_image(image, image_size=int(getattr(self.model, "image_size", 518)))
             meta = get_letterbox_meta(image)
             self._last = (model_rgb, (meta["width"], meta["height"]), maps_out)
-            for it in sorted(items, key=lambda i: i["low_reliability"]):  # same order as the UI cards
-                overlays.append((heatmap_overlay(model_rgb, maps_out[it["label"]], (meta["width"], meta["height"])),
-                                 it["label"]))
+        ctx = getattr(self, "_last", None) if maps_out else None
         return {"text": text, "rows": rows, "non_diagnostic": None, "header": header.strip(), "critical": top,
                 "findings": [i for i in items if not i["low_reliability"]],
                 "low_reliability": [i for i in items if i["low_reliability"]], "notes": bottom[1:] if listed_order
-                else bottom, "report": res["report"], "overlays": overlays, "maps": maps_out}
+                else bottom, "report": res["report"], "overlays": overlays, "maps": maps_out,
+                "outline_ctx": ctx}
 
     def overlay_for(self, cls: str) -> Image.Image | None:
-        """Heatmap for any finding class on the last analysed image (for 'show any finding' in the UI)."""
+        """Colour heatmap for any finding class on the last analysed image (internal / debugging)."""
         last = getattr(self, "_last", None)
         if not last or cls not in last[2]:
             return None
         return heatmap_overlay(last[0], last[2][cls], last[1])
+
+    def outline_for(self, cls: str, ctx=None) -> tuple[Image.Image | None, Image.Image | None, bool]:
+        """(plain image, outlined image or None, spread flag) for a flagged finding. Pass the result's
+        "outline_ctx" (per user session); without it the last analysed image is used (single-user scripts)."""
+        last = ctx if ctx is not None else getattr(self, "_last", None)
+        if not last or cls not in last[2]:
+            return None, None, False
+        return evidence_outline(last[0], last[2][cls], last[1])

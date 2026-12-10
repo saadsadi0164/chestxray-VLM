@@ -283,3 +283,68 @@ class TestHeatmapAndUiParts(unittest.TestCase):
         self.assertEqual([i["label"] for i in full["low_reliability"]], ["Pneumonia"])
         self.assertEqual(full["overlays"], [])
         self.assertIn("\nR\n", full["text"])
+
+
+class TestEvidenceOutline(unittest.TestCase):
+    """Outline = fewest patches carrying half the LSE spatial score; none when evidence is spread or scattered."""
+
+    def _maps(self):
+        import numpy as np
+        yy, xx = np.mgrid[0:37, 0:37]
+        rng = np.random.default_rng(1)
+        blob = lambda x, y, a, s: a * np.exp(-((xx + .5 - x) ** 2 + (yy + .5 - y) ** 2) / (2 * s * s))  # noqa: E731
+        return {"focal": -2 + blob(25, 11, 5, 1.5) + rng.normal(0, .3, (37, 37)),
+                "bilateral": -2 + blob(12, 20, 4, 2) + blob(25, 20, 4, 2) + rng.normal(0, .3, (37, 37)),
+                "flat": rng.normal(0, .3, (37, 37))}
+
+    def test_region_rules(self):
+        from execution.backup_app import SPREAD_FRACTION, evidence_region
+        m = self._maps()
+        _, reg, frac = evidence_region(m["focal"])
+        self.assertLessEqual(frac, SPREAD_FRACTION)
+        self.assertTrue(reg[11, 25])
+        _, reg, frac = evidence_region(m["bilateral"])
+        self.assertLessEqual(frac, SPREAD_FRACTION)
+        self.assertTrue(reg[20, 12] and reg[20, 25])  # both sides kept
+        self.assertGreater(evidence_region(m["flat"])[2], SPREAD_FRACTION)
+
+    def test_outline_none_when_spread_and_padding_excluded(self):
+        import numpy as np
+        from PIL import Image
+        from execution.backup_app import evidence_outline
+        rgb = Image.new("RGB", (518, 518), (90, 90, 90))
+        m = self._maps()
+        base, ov, spread = evidence_outline(rgb, m["flat"], (384, 512))
+        self.assertIsNone(ov)
+        self.assertTrue(spread)
+        big = np.full((37, 37), -5.0)
+        big[:, :3] = 8.0  # all evidence in the left padding columns
+        _, ov, spread = evidence_outline(rgb, big + np.random.default_rng(0).normal(0, .01, (37, 37)), (384, 512))
+        if ov is not None:  # must not draw in padding; the crop removes padding columns
+            self.assertEqual(ov.size, base.size)
+        _, ov, spread = evidence_outline(rgb, m["focal"], (384, 512))
+        self.assertIsNotNone(ov)
+        self.assertFalse(spread)
+
+
+class TestEvidenceOutlineReviewFixes(unittest.TestCase):
+    def test_many_equal_peaks_is_spread_and_single_patch_focus_is_drawn(self):
+        import numpy as np
+        from PIL import Image
+        from execution.backup_app import evidence_outline, evidence_region
+        m = np.full((37, 37), -4.0)
+        for y in range(4, 37, 9):
+            for x in range(4, 37, 9):
+                m[y, x] = 3.0
+        self.assertEqual(evidence_region(m)[2], 1.0)
+        rgb = Image.new("RGB", (518, 518), (90, 90, 90))
+        one = np.full((37, 37), -4.0)
+        one[18, 18] = 9.0
+        base, ov, spread = evidence_outline(rgb, one, (512, 512))
+        self.assertFalse(spread)
+        self.assertGreater(int((np.asarray(ov) != np.asarray(base)).any(axis=-1).sum()), 0)
+
+    def test_in_ten_never_says_ten_in_ten(self):
+        import app_backup
+        self.assertEqual(app_backup.in_ten(0.96), "about 9 in 10")
+        self.assertIsNone(app_backup.in_ten(None))

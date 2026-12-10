@@ -196,3 +196,15 @@ Edema 0.49, ECM 0.46, Atelectasis 0.27, Consolidation 0.16, Pneumonia 0.11. Per 
 The app shows listed findings with precision < 0.30 as "low-reliability suggestions" (display rule fixed before
 viewing any app output) and overlays the model's own per-class spatial evidence maps as heatmaps (alignment
 checked on a synthetic non-square image). The scored report text is unchanged.
+
+## Simplified app and evidence outlines (recorded 2026-12-11; display-only, append-only)
+Based on the research report "Chest Xray heatmaps UX and accuracy" (owner's request for a simpler screen and a
+heatmap that marks the finding). Rainbow min-max heatmaps removed: they always showed a hot spot. The outline
+now marks the fewest patches holding 50% of softmax(map), the exact per-patch share of the LSE spatial term
+(r = 1; the spatial term is 30% of the image logit), padding excluded; no outline when that needs > 25% of the
+image or > 3 separate pieces. Fixed rules, not tuned (no localisation ground truth available here; tuning on
+CheXlocalize validation would be the next step). Main screen: headline, up to 3 findings with measured
+precision >= 0.30 in plain words with "right about X in 10 times", one warning; everything else in "More
+details". Scored report text unchanged. Reviews: Haiku visual checklist, Sonnet code review (2 outline bugs fixed).
+Accuracy changes (re-picked thresholds, ensemble with Study 3, verifier features, mild TTA) change scored output
+and need a new pre-registered study with one locked-test run; not done here.
