@@ -1,0 +1,7 @@
+# Minimal packages for app_backup.py (Study 4 research model)
+torch>=2.2
+transformers>=4.40
+gradio>=4.40
+numpy
+pillow
+pydicom
