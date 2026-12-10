@@ -205,6 +205,7 @@ class TestAppSafetySections(unittest.TestCase):
         from execution import backup_app
         rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
         rep.model, rep.device, rep.validated, rep.research_point, rep.research_macro = None, "cpu", False, False, None
+        rep.reliability = {}
         rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Pneumothorax": 0.8, "Hernia": None},
                           "finding": {"Pneumothorax": 0.3, "Hernia": None}}
         res = {"findings": [{"label": "Pneumothorax", "zone": "right upper zone"}],
@@ -225,6 +226,7 @@ class TestAppReviewFixes(unittest.TestCase):
         from execution import backup_app
         rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
         rep.model, rep.device, rep.validated, rep.research_point, rep.research_macro = None, "cpu", False, True, 0.6339
+        rep.reliability = {}
         rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Cardiomegaly": 0.5, "Enlarged Cardiomediastinum": None},
                           "finding": {"Cardiomegaly": 0.3, "Enlarged Cardiomediastinum": None}}
         res = {"findings": [{"label": "Cardiomegaly", "zone": "z"}, {"label": "Enlarged Cardiomediastinum", "zone": "z"}],
@@ -235,3 +237,49 @@ class TestAppReviewFixes(unittest.TestCase):
         self.assertIn("Enlarged Cardiomediastinum: possible, implied by a related finding", text)
         self.assertNotIn("Not assessed", text)
         self.assertIn("(0.63 vs 0.67 over 10 findings)", text)
+
+
+class TestHeatmapAndUiParts(unittest.TestCase):
+    def test_overlay_peak_lands_on_marked_spot_in_non_square_image(self):
+        import tempfile
+        import numpy as np
+        from PIL import Image
+        from execution.backup_app import heatmap_overlay
+        from execution.vision_core import get_letterbox_meta, letterbox_crop_box, preprocess_to_rgb_image
+        with tempfile.TemporaryDirectory() as tmp:
+            p = f"{tmp}/x.png"
+            Image.fromarray(np.full((560, 420), 120, np.uint8)).save(p)
+            rgb, m = preprocess_to_rgb_image(p), get_letterbox_meta(p)
+            S = rgb.size[0]
+            t, b, l, r = letterbox_crop_box(m["width"], m["height"], S)
+            px, py = (l + 0.7 * (r - l)) / S * 37, (t + 0.3 * (b - t)) / S * 37
+            yy, xx = np.mgrid[0:37, 0:37]
+            ov = np.asarray(heatmap_overlay(rgb, -3 + 6 * np.exp(-((xx + .5 - px) ** 2 + (yy + .5 - py) ** 2) / 4.5),
+                                            (m["width"], m["height"])), dtype=float)
+            self.assertEqual(ov.shape[:2], (b - t, r - l))
+            red = ov[..., 0] - ov[..., 2]
+            y, x = np.unravel_index(np.argmax(red), red.shape)
+            self.assertAlmostEqual(x / ov.shape[1], 0.7, delta=0.05)
+            self.assertAlmostEqual(y / ov.shape[0], 0.3, delta=0.05)
+
+    def test_low_reliability_split_and_zone_wording(self):
+        from unittest import mock
+        import numpy as np
+        from execution import backup_app
+        rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
+        rep.model, rep.device, rep.validated, rep.research_point, rep.research_macro = None, "cpu", False, True, 0.63
+        rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Pneumonia": 0.3, "Support Devices": 0.5},
+                          "finding": {"Pneumonia": 0.4, "Support Devices": 0.5}}
+        rep.reliability = {"per_finding": {"Pneumonia": {"sensitivity": 0.17, "precision": 0.11},
+                                           "Support Devices": {"sensitivity": 0.91, "precision": 0.79}}}
+        res = {"findings": [{"label": "Pneumonia", "zone": "left lower zone"},
+                            {"label": "Support Devices", "zone": "mid lung"}],
+               "probabilities": {"Pneumonia": 0.47, "Support Devices": 0.78}, "report": "R"}
+        with mock.patch.object(backup_app, "detect_findings", return_value=res), \
+             mock.patch.object(backup_app, "non_diagnostic_reason", return_value=None):
+            full = rep.analyze_full("img.png")
+        self.assertEqual([i["label"] for i in full["findings"]], ["Support Devices"])
+        self.assertEqual(full["findings"][0]["zone"], "device position not assessed")
+        self.assertEqual([i["label"] for i in full["low_reliability"]], ["Pneumonia"])
+        self.assertEqual(full["overlays"], [])
+        self.assertIn("\nR\n", full["text"])

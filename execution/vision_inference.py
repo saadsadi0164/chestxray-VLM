@@ -128,8 +128,10 @@ def detect_findings(
     image_or_path: Image.Image | str | os.PathLike[str],
     thresholds: dict[str, float | None],
     device: str | torch.device | None = None,
+    return_maps: bool = False,
 ) -> dict[str, Any]:
     """
+    `return_maps=True` adds "spatial_maps" ({class: 2-D logit grid, numpy}) for display; the rest is unchanged.
     Runs one offline Vision Core forward pass in eval/no_grad mode, thresholds fused
     sigmoid probabilities (ignoring "Normal"), localizes positive classes via
     `localize_spatial_map`, and renders the backup v3 report.
@@ -184,11 +186,15 @@ def detect_findings(
     findings.sort(key=lambda item: (URGENCY[item["label"]], item["label"]))
     report = write_report(findings)
 
-    return {
+    out = {
         "findings": findings,
         "probabilities": probabilities,
         "report": report,
     }
+    if return_maps:
+        maps_np = spatial_maps[0].detach().float().cpu().numpy()
+        out["spatial_maps"] = {cls: maps_np[AUX_CLASS_TO_IDX[cls]] for cls in FINDING_CLASSES}
+    return out
 
 
 def _load_manifest_rows(manifest_path: Path) -> list[dict[str, Any]]:

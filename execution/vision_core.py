@@ -251,6 +251,20 @@ class RadDinoVisionCore(nn.Module):
             raise RuntimeError("Stage 'B' did not unfreeze any parameters in encoder.layer or layernorm.")
 
 
+def letterbox_crop_box(w: int, h: int, image_size: int = RAD_DINO_IMAGE_SIZE) -> tuple[int, int, int, int]:
+    """(top, bottom, left, right) of the unpadded anatomy inside the square `image_size` letterbox."""
+    max_dim = max(h, w)
+    pad_top = (max_dim - h) // 2
+    pad_bottom = max_dim - h - pad_top
+    pad_left = (max_dim - w) // 2
+    pad_right = max_dim - w - pad_left
+    top = max(0, min(image_size - 1, int(round(pad_top * image_size / max_dim))))
+    bottom = max(top + 1, min(image_size, image_size - int(round(pad_bottom * image_size / max_dim))))
+    left = max(0, min(image_size - 1, int(round(pad_left * image_size / max_dim))))
+    right = max(left + 1, min(image_size, image_size - int(round(pad_right * image_size / max_dim))))
+    return top, bottom, left, right
+
+
 def localize_spatial_map(
     spatial_map_2d: torch.Tensor | np.ndarray,
     label: str,
@@ -298,16 +312,7 @@ def localize_spatial_map(
         if w <= 0 or h <= 0:
             raise ValueError(f"letterbox_meta dimensions must be > 0, got w={w}, h={h}")
         if h != w:
-            max_dim = max(h, w)
-            pad_top = (max_dim - h) // 2
-            pad_bottom = max_dim - h - pad_top
-            pad_left = (max_dim - w) // 2
-            pad_right = max_dim - w - pad_left
-
-            top = max(0, min(image_size - 1, int(round(pad_top * image_size / max_dim))))
-            bottom = max(top + 1, min(image_size, image_size - int(round(pad_bottom * image_size / max_dim))))
-            left = max(0, min(image_size - 1, int(round(pad_left * image_size / max_dim))))
-            right = max(left + 1, min(image_size, image_size - int(round(pad_right * image_size / max_dim))))
+            top, bottom, left, right = letterbox_crop_box(w, h, image_size)
             up = up[:, :, top:bottom, left:right]
 
     grid_n = max(int(map_t.shape[0]), int(map_t.shape[1]))

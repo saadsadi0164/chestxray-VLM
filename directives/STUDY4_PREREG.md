@@ -186,3 +186,13 @@ weights and shows NOT VALIDATED with the 0.63 vs 0.67 figure. The locked-test ru
 PASS_VALIDATION). Independent review (separate model, 2026-12-10): pairing check made mandatory, duplicate-study
 check added, certainty wording softened ("possible, above the strict threshold"), normal line says it does not
 exclude disease. Files: owner's results-2/study4_app/.
+
+## Practical check and app heatmaps (recorded 2026-12-10; report-only, append-only)
+`execution/practical_check.py` re-scored all 4,080 val_calib studies out-of-fold at t = 2.5 (each patient fold
+judged by thresholds fitted on the other). Sensitivities equal the calibration figures. Precision (val_calib
+prevalence): Support Devices 0.79, Effusion 0.73, Pneumothorax 0.65, Lung Opacity 0.53, Cardiomegaly 0.52,
+Edema 0.49, ECM 0.46, Atelectasis 0.27, Consolidation 0.16, Pneumonia 0.11. Per source: CheXpert normals flagged
+22%, abnormals missed 10%; PadChest normals flagged 11%, abnormals missed 30%; SIIM abnormals missed 1%.
+The app shows listed findings with precision < 0.30 as "low-reliability suggestions" (display rule fixed before
+viewing any app output) and overlays the model's own per-class spatial evidence maps as heatmaps (alignment
+checked on a synthetic non-square image). The scored report text is unchanged.
