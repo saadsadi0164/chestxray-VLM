@@ -144,3 +144,19 @@ Copied verbatim from `claude/blissful-gates-ymudh7` (f47d82c); sections 1-8 abov
 | B8 non-diagnostic images | training: quality filter (rule 5); app: blank/unreadable uploads are refused with a NON-DIAGNOSTIC message (`backup_app.non_diagnostic_reason`) |
 | e3d77e1 16-bit uploads saturated by RGB conversion | fixed in `app.py`: uploads are passed as file paths to the backup path |
 | B10 demographics | not measured by the backup yet (candidate report-only metric for a later study) |
+
+## 10. 2026-12-10: MedGemma CXR knowledge-transfer review (owner-supplied summary)
+
+Gap analysis against the backup model (RAD-DINO + calibrated thresholds + template report). Most items in that
+summary are prompt modules for a generative VLM and do not apply to a classifier with a template report.
+
+| Item | Status here |
+| --- | --- |
+| C01 pad to square, resolution matched to the encoder | present: centred black letterbox, 512 cache -> 518 RAD-DINO input |
+| C02 DICOM to 8-bit (rescale, VOI window, MONOCHROME1 inversion) | present: `preprocess._load_dicom_float32` |
+| C09/M4 no invented device details, C14/V3 no temporal words | present: `report_writer.BANNED_PATTERNS` (device type/position, comparison words) |
+| C11 uncertainty states, C15 preliminary framing, C16 critical flag, V7 normal guard | added 2026-12-10, display only (`backup_app.safety_sections`); the scored `write_report` text is unchanged |
+| C17 self-consistency / C18 second model | ensemble checked as Study 5, not run (see STUDY4_PREREG.md) |
+| C05/C19 boxes and RL, C20 report SFT, M2-M6 prompt rules | not applicable (no generative model in the backup path; MedGemma box data needs PhysioNet) |
+| Encoder: MedGemma 2 kept a generic frozen encoder; MG1.5's medical encoder (MedSigLIP) scored higher | we already use a medical encoder (RAD-DINO) with partial fine-tuning |
+| External reference: every MedGemma version scores only ~49-51 macro F1 on CheXpert labels | supports the Study 4 reading that CheXpert report-derived labels (pneumonia, consolidation) cap validation scores |

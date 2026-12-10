@@ -166,3 +166,13 @@ training/calibration commit bee7bd4 (session 2, 2x T4, 469 min, best epoch 5). V
   (0.63), Edema 0.80 (0.72), Support Devices 0.91 (0.90), Cardiomegaly 0.58 (0.66), Atelectasis 0.51 (0.58),
   Effusion 0.81 (0.82), Consolidation 0.40 (0.40), Pneumonia 0.17 (0.11; 99 CheXpert-labelled cases).
 - CheXpert per-class AUROC (val_calib): Atelectasis 0.68, Lung Opacity 0.70, Consolidation 0.75, Pneumonia 0.76.
+
+## Study 5 (ensemble) feasibility check (recorded 2026-12-10; append-only)
+Proposed Study 5 = mean of Study 3 and Study 4 probabilities, scored on Study 4's val_calib. Overlap check
+(computed on the owner's machine; only patient keys left it): Study 3 trained on 186 val_calib patients
+(PadChest-GR 166 studies, SIIM 21; no CheXpert, all above patient 15810). A fair ensemble score must drop them.
+Study 4 alone on the remaining 3,893 studies (replayed from saved probabilities, deciding parent rule):
+t = 2.5 FA 0.182 (fails 0.18), t = 2.6 FA 0.143 / NB 0.102 (fails 0.10), macro 0.60-0.61 vs 0.67. The ensemble
+would need about +0.06 to +0.07 macro, above the usual +0.01 to +0.03 from averaging two models of the same
+backbone; estimated pass chance 10-15%. Not run. The same comparison shows the val_calib macro moves by about
+0.03 when 5% of studies are removed, i.e. validation noise is of the same size as Study 4's 0.036 shortfall.

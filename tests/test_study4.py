@@ -179,3 +179,39 @@ class TestAppNonDiagnostic(unittest.TestCase):
             self.assertEqual(non_diagnostic_reason(str(d / "blank.png")), "blank_low_std")
             self.assertEqual(non_diagnostic_reason(d / "broken.png"), "unreadable")
             self.assertIsNone(non_diagnostic_reason(str(d / "xray16.png")))
+
+
+class TestAppSafetySections(unittest.TestCase):
+    """MedGemma review items C11/C15/C16/V7: display-only additions around an unchanged template report."""
+
+    def test_critical_certainty_and_normal_guard(self):
+        from execution.backup_app import PRELIMINARY_NOTE, safety_sections
+        top, bottom = safety_sections(["Pneumothorax", "Effusion"], {"Pneumothorax": "high", "Effusion": "moderate"},
+                                      ["Hernia"])
+        self.assertEqual(len(top), 1)
+        self.assertTrue(top[0].startswith("CRITICAL: possible pneumothorax"))
+        self.assertIn("Pneumothorax: probable (high confidence)", bottom[0])
+        self.assertIn("Effusion: possible (moderate confidence)", bottom[0])
+        self.assertTrue(any("Hernia" in x for x in bottom))
+        self.assertEqual(bottom[-1], PRELIMINARY_NOTE)
+        top, bottom = safety_sections([], {}, [])
+        self.assertEqual(top, [])
+        self.assertIn("within the limitations", bottom[0])
+
+    def test_scored_report_text_is_unchanged(self):
+        from unittest import mock
+        from execution import backup_app
+        rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
+        rep.model, rep.device, rep.validated = None, "cpu", False
+        rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Pneumothorax": 0.8, "Hernia": None},
+                          "finding": {"Pneumothorax": 0.3, "Hernia": None}}
+        res = {"findings": [{"label": "Pneumothorax", "zone": "right upper zone"}],
+               "probabilities": {"Pneumothorax": 0.9, "Hernia": 0.1}, "report": "FINDINGS: x\nIMPRESSION: y"}
+        with mock.patch.object(backup_app, "detect_findings", return_value=res), \
+             mock.patch.object(backup_app, "non_diagnostic_reason", return_value=None):
+            text, rows = rep.analyze("img.png")
+        self.assertIn("\nFINDINGS: x\nIMPRESSION: y\n", text)
+        self.assertTrue(text.startswith("[NOT VALIDATED"))
+        self.assertIn("CRITICAL: possible pneumothorax", text)
+        self.assertIn("Not assessed by this model (too few validation examples): Hernia.", text)
+        self.assertEqual(len(rows), 2)

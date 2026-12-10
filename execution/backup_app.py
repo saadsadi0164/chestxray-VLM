@@ -50,6 +50,40 @@ def non_diagnostic_reason(image) -> str | None:
     return None  # in-memory images are checked by the caller's loader
 
 
+# Display-only safety framing adapted from the MedGemma CXR knowledge-transfer review (C11, C15, C16, V7).
+# It is added around the template report in the app; write_report's text (what the locked test scores) is unchanged.
+PRELIMINARY_NOTE = ("Preliminary AI-generated read for research use only. It is not a diagnosis and must be "
+                    "reviewed by a qualified clinician.")
+CRITICAL_FINDINGS = {"Pneumothorax": "possible pneumothorax", "Mediastinal Shift": "possible mediastinal shift"}
+CERTAINTY_WORDS = {"high": "probable (high confidence)", "moderate": "possible (moderate confidence)",
+                   "implied": "possible (implied by a related finding)"}
+SCOPE_NOTE = ("Limitations: single frontal view only; lateral views are not supported. Device type and position, "
+              "nodule size and comparison with earlier studies are not assessed.")
+
+
+def safety_sections(listed: list[str], tiers: dict[str, str], not_assessed: list[str]) -> tuple[list[str], list[str]]:
+    """Returns (lines above the report, lines below it) for the app display."""
+    top = [f"CRITICAL: {CRITICAL_FINDINGS[c]} - needs immediate clinician review."
+           for c in listed if c in CRITICAL_FINDINGS]
+    bottom = []
+    if listed:
+        bottom.append("Certainty: " + "; ".join(f"{c}: {CERTAINTY_WORDS[tiers[c]]}" for c in listed) + ".")
+    else:
+        # Normal-study guard (V7): "normal" only within the stated limits of what was evaluated.
+        bottom.append("No abnormality was identified among the evaluated findings, within the limitations below.")
+    if not_assessed:
+        bottom.append("Not assessed by this model (too few validation examples): " + ", ".join(sorted(not_assessed)) + ".")
+    bottom += [SCOPE_NOTE, PRELIMINARY_NOTE]
+    return top, bottom
+
+
+def _thresholds_of(thresholds: dict[str, Any], cls: str) -> tuple[float | None, float | None]:
+    if "rule" in thresholds:
+        return thresholds["gate"].get(cls), thresholds["finding"].get(cls)
+    v = thresholds.get(cls)
+    return v, v
+
+
 class BackupVisionReporter:
     def __init__(self, model_dir: str | Path, device: str = "cpu"):
         from execution.vision_core import load_vision_core  # heavy import only when the backup is used
@@ -74,4 +108,9 @@ class BackupVisionReporter:
         rows = [_status(res["probabilities"], self.thresholds, c, listed)
                 for c in sorted(res["probabilities"], key=lambda c: -res["probabilities"][c])]
         header = "" if self.validated else "[NOT VALIDATED: no PASS_VALIDATION go/no-go in the model folder]\n"
-        return header + res["report"], rows
+        listed_order = [f["label"] for f in res["findings"]]
+        tiers = {c: confidence_tier(res["probabilities"][c], *_thresholds_of(self.thresholds, c)) for c in listed_order}
+        not_assessed = [c for c in res["probabilities"] if _thresholds_of(self.thresholds, c) == (None, None)]
+        top, bottom = safety_sections(listed_order, tiers, not_assessed)
+        text = "\n".join([*top, res["report"], "", *bottom])
+        return header + text, rows
