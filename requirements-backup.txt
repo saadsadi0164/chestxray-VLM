@@ -1,7 +1,10 @@
-# Minimal packages for app_backup.py (Study 4 research model)
+# Packages for app_backup.py (Study 4 research model). Checked in a clean virtual environment, 2026-12-10.
+# The vision core imports parts of the older pipeline, hence torchxrayvision and peft.
 torch>=2.2
 transformers>=4.40
 gradio>=4.40
 numpy
 pillow
 pydicom
+torchxrayvision
+peft
