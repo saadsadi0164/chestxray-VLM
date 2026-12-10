@@ -299,3 +299,10 @@ single-threshold rule fails; that result is report-only, so continue to `recalib
 ## App: backup report mode
 `BACKUP_MODEL_DIR=<folder with vision_core.pt, thresholds.json[, go_no_go_calibrated.json]> python app.py`
 adds a "Backup Vision Core" mode that runs exactly the tested path (Vision Core -> thresholds -> template report).
+
+## Running the Study 4 research model in the app (2026-12-10)
+1. From the Kaggle session 2 notebook output, download `vision_train/vision_core.pt` (sha256 must be
+   3dbb85f1b4a969db827ffee2a2dc0d599e8790900a49a5837d1eed08159007e0; `shasum -a 256 vision_core.pt`).
+2. Put it in `results-2/study4_app/` next to `thresholds.json` and `go_no_go_calibrated.json`.
+3. `BACKUP_MODEL_DIR=<path>/results-2/study4_app python app.py`, choose the "Backup Vision Core" mode.
+The app shows NOT VALIDATED and refuses any other weights. Do not run the locked test with this folder.

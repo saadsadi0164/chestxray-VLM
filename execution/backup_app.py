@@ -55,8 +55,9 @@ def non_diagnostic_reason(image) -> str | None:
 PRELIMINARY_NOTE = ("Preliminary AI-generated read for research use only. It is not a diagnosis and must be "
                     "reviewed by a qualified clinician.")
 CRITICAL_FINDINGS = {"Pneumothorax": "possible pneumothorax", "Mediastinal Shift": "possible mediastinal shift"}
-CERTAINTY_WORDS = {"high": "probable (high confidence)", "moderate": "possible (moderate confidence)",
-                   "implied": "possible (implied by a related finding)"}
+# "high" only means the score passed the strict gate set from normal X-rays; precision was not validated.
+CERTAINTY_WORDS = {"high": "possible, above the strict threshold", "moderate": "possible, above the listing threshold",
+                   "implied": "possible, implied by a related finding"}
 SCOPE_NOTE = ("Limitations: single frontal view only; lateral views are not supported. Device type and position, "
               "nodule size and comparison with earlier studies are not assessed.")
 
@@ -70,9 +71,12 @@ def safety_sections(listed: list[str], tiers: dict[str, str], not_assessed: list
         bottom.append("Certainty: " + "; ".join(f"{c}: {CERTAINTY_WORDS[tiers[c]]}" for c in listed) + ".")
     else:
         # Normal-study guard (V7): "normal" only within the stated limits of what was evaluated.
-        bottom.append("No abnormality was identified among the evaluated findings, within the limitations below.")
+        bottom.append("No abnormality was identified among the evaluated findings, within the limitations below. "
+                      "This does not exclude disease.")
     if not_assessed:
         bottom.append("Not assessed by this model (too few validation examples): " + ", ".join(sorted(not_assessed)) + ".")
+    if not top:
+        bottom.append("No critical flag was raised; this does not rule out pneumothorax.")
     bottom += [SCOPE_NOTE, PRELIMINARY_NOTE]
     return top, bottom
 
@@ -89,12 +93,25 @@ class BackupVisionReporter:
         from execution.vision_core import load_vision_core  # heavy import only when the backup is used
 
         d = Path(model_dir)
-        self.model, _ = load_vision_core(d / "vision_core.pt", device=device)
-        self.thresholds = load_thresholds(d / "thresholds.json")
         gng = d / "go_no_go_calibrated.json"
         self.validated = False
+        self.research_point = False
+        self.research_macro = None
         if gng.is_file():
-            self.validated = json.loads(gng.read_text(encoding="utf-8")).get("overall") == "PASS_VALIDATION"
+            g = json.loads(gng.read_text(encoding="utf-8"))
+            self.validated = g.get("overall") == "PASS_VALIDATION"
+            self.research_point = g.get("status") == "RESEARCH_OPERATING_POINT"
+            self.research_macro = (g.get("cross_fitted") or {}).get("macro_sensitivity_10")
+            want = str((g.get("hashes") or {}).get("vision_core_pt_sha256") or "").lower()
+            if self.research_point and not want:
+                raise ValueError("research operating point without a recorded vision_core.pt sha256")
+            if want:
+                from execution.vision_data import sha256_file
+
+                if sha256_file(d / "vision_core.pt").lower() != want:
+                    raise ValueError("vision_core.pt does not match the model the thresholds were set for")
+        self.model, _ = load_vision_core(d / "vision_core.pt", device=device)
+        self.thresholds = load_thresholds(d / "thresholds.json")
         self.device = device
 
     def analyze(self, image) -> tuple[str, list[list[str]]]:
@@ -107,10 +124,18 @@ class BackupVisionReporter:
         listed = {f["label"] for f in res["findings"]}
         rows = [_status(res["probabilities"], self.thresholds, c, listed)
                 for c in sorted(res["probabilities"], key=lambda c: -res["probabilities"][c])]
-        header = "" if self.validated else "[NOT VALIDATED: no PASS_VALIDATION go/no-go in the model folder]\n"
+        if self.validated:
+            header = ""
+        elif self.research_point:
+            got = f" ({self.research_macro:.2f} vs 0.67 over 10 findings)" if self.research_macro is not None else ""
+            header = ("[NOT VALIDATED: research operating point; this model missed its validation sensitivity "
+                      f"target{got}, so findings can be missed]\n")
+        else:
+            header = "[NOT VALIDATED: no PASS_VALIDATION go/no-go in the model folder]\n"
         listed_order = [f["label"] for f in res["findings"]]
         tiers = {c: confidence_tier(res["probabilities"][c], *_thresholds_of(self.thresholds, c)) for c in listed_order}
-        not_assessed = [c for c in res["probabilities"] if _thresholds_of(self.thresholds, c) == (None, None)]
+        not_assessed = [c for c in res["probabilities"]
+                        if c not in tiers and _thresholds_of(self.thresholds, c) == (None, None)]
         top, bottom = safety_sections(listed_order, tiers, not_assessed)
         text = "\n".join([*top, res["report"], "", *bottom])
         return header + text, rows

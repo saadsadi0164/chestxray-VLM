@@ -190,19 +190,21 @@ class TestAppSafetySections(unittest.TestCase):
                                       ["Hernia"])
         self.assertEqual(len(top), 1)
         self.assertTrue(top[0].startswith("CRITICAL: possible pneumothorax"))
-        self.assertIn("Pneumothorax: probable (high confidence)", bottom[0])
-        self.assertIn("Effusion: possible (moderate confidence)", bottom[0])
+        self.assertIn("Pneumothorax: possible, above the strict threshold", bottom[0])
+        self.assertIn("Effusion: possible, above the listing threshold", bottom[0])
         self.assertTrue(any("Hernia" in x for x in bottom))
         self.assertEqual(bottom[-1], PRELIMINARY_NOTE)
         top, bottom = safety_sections([], {}, [])
         self.assertEqual(top, [])
         self.assertIn("within the limitations", bottom[0])
+        self.assertIn("does not exclude disease", bottom[0])
+        self.assertTrue(any("does not rule out pneumothorax" in x for x in bottom))
 
     def test_scored_report_text_is_unchanged(self):
         from unittest import mock
         from execution import backup_app
         rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
-        rep.model, rep.device, rep.validated = None, "cpu", False
+        rep.model, rep.device, rep.validated, rep.research_point, rep.research_macro = None, "cpu", False, False, None
         rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Pneumothorax": 0.8, "Hernia": None},
                           "finding": {"Pneumothorax": 0.3, "Hernia": None}}
         res = {"findings": [{"label": "Pneumothorax", "zone": "right upper zone"}],
@@ -215,3 +217,21 @@ class TestAppSafetySections(unittest.TestCase):
         self.assertIn("CRITICAL: possible pneumothorax", text)
         self.assertIn("Not assessed by this model (too few validation examples): Hernia.", text)
         self.assertEqual(len(rows), 2)
+
+
+class TestAppReviewFixes(unittest.TestCase):
+    def test_listed_parent_is_not_also_not_assessed_and_research_header(self):
+        from unittest import mock
+        from execution import backup_app
+        rep = backup_app.BackupVisionReporter.__new__(backup_app.BackupVisionReporter)
+        rep.model, rep.device, rep.validated, rep.research_point, rep.research_macro = None, "cpu", False, True, 0.6339
+        rep.thresholds = {"rule": "two_stage_f1_parent_v1", "gate": {"Cardiomegaly": 0.5, "Enlarged Cardiomediastinum": None},
+                          "finding": {"Cardiomegaly": 0.3, "Enlarged Cardiomediastinum": None}}
+        res = {"findings": [{"label": "Cardiomegaly", "zone": "z"}, {"label": "Enlarged Cardiomediastinum", "zone": "z"}],
+               "probabilities": {"Cardiomegaly": 0.9, "Enlarged Cardiomediastinum": 0.2}, "report": "R"}
+        with mock.patch.object(backup_app, "detect_findings", return_value=res), \
+             mock.patch.object(backup_app, "non_diagnostic_reason", return_value=None):
+            text, _ = rep.analyze("img.png")
+        self.assertIn("Enlarged Cardiomediastinum: possible, implied by a related finding", text)
+        self.assertNotIn("Not assessed", text)
+        self.assertIn("(0.63 vs 0.67 over 10 findings)", text)

@@ -176,3 +176,13 @@ t = 2.5 FA 0.182 (fails 0.18), t = 2.6 FA 0.143 / NB 0.102 (fails 0.10), macro 0
 would need about +0.06 to +0.07 macro, above the usual +0.01 to +0.03 from averaging two models of the same
 backbone; estimated pass chance 10-15%. Not run. The same comparison shows the val_calib macro moves by about
 0.03 when 5% of studies are removed, i.e. validation noise is of the same size as Study 4's 0.036 shortfall.
+
+## Research operating point for the app (recorded 2026-12-10; append-only)
+Validation stays FAIL. So the app can run Study 4 for research, `execution/research_operating_point.py` wrote
+thresholds by a fixed rule (smallest grid t meeting both safety limits, no data problems): t = 2.5, cross-fitted
+FA 0.157, NB 0.084, macro 0.634. go_no_go says overall FAIL / RESEARCH_OPERATING_POINT and records
+vision_core.pt sha256 3dbb85f1...07e0 (checked against the Study 4 calibration go/no-go); the app refuses other
+weights and shows NOT VALIDATED with the 0.63 vs 0.67 figure. The locked-test runner refuses it (it requires
+PASS_VALIDATION). Independent review (separate model, 2026-12-10): pairing check made mandatory, duplicate-study
+check added, certainty wording softened ("possible, above the strict threshold"), normal line says it does not
+exclude disease. Files: owner's results-2/study4_app/.
