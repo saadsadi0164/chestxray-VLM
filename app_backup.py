@@ -110,7 +110,7 @@ def render_main(full, picked: str | None = None) -> str:
     if main:
         out.append(f"<ul style='list-style:none;margin:36px 0 0;padding:0;border-top:1px solid {LINE}'>")
         for it in main:
-            dot = AMBER if it["label"] == picked else "#3A3E45"
+            dot = "#3A3E45"
             out.append(
                 f"<li style='border-bottom:1px solid {LINE};padding:20px 0;display:flex;gap:16px;align-items:flex-start'>"
                 f"<span style='flex:none;width:8px;height:8px;border-radius:50%;margin-top:9px;background:{dot}'></span>"
@@ -145,7 +145,6 @@ def render_details(full) -> str:
                           for i in weak)
         out.append(block("Weaker signals", f"Often wrong in testing: {items}."))
     out.append(block("What this tool does not check", "<br>".join(html.escape(n) for n in full.get("notes", []))))
-    out.append(block("About the outline", html.escape(OUTLINE_NOTE)))
     if full.get("header"):
         out.append(f"<div style=\"{MONO};font-size:11px;letter-spacing:0.04em;color:#8A9099\">"
                    f"{html.escape(full['header'].strip('[]'))}</div>")
@@ -166,31 +165,24 @@ FOOT = (f"<div style=\"{MONO};font-size:11px;letter-spacing:0.08em;color:#8A9099
 
 
 def build_ui(reporter) -> gr.Blocks:
-    def show(cls, outline, st):
-        if not cls or not st or st.get("ctx") is None:
-            return None, ""
-        base, ov, spread = reporter.outline_for(cls, st["ctx"])
-        if base is None:
-            return None, ""
-        if spread or ov is None:
-            return base, SPREAD_NOTE
-        return (ov if outline else base), OUTLINE_NOTE
+    def xray(st):
+        """The X-ray as the model saw it (cropped to the anatomy). Location outlines were removed on
+        2026-12-11: neither the colour heatmap nor the evidence outline marked findings reliably."""
+        if not st or st.get("ctx") is None:
+            return None
+        model_rgb, (w, h), _ = st["ctx"]
+        from execution.vision_core import letterbox_crop_box
+        size = model_rgb.size[0]
+        t, b, l, r = letterbox_crop_box(w, h, size) if w != h else (0, size, 0, size)
+        return model_rgb.convert("RGB").crop((l, t, r, b))
 
     def run(path):
         if not path:
-            return EMPTY, gr.update(choices=[], value=None, visible=False), None, "", "", "", [], None
+            return EMPTY, None, "", "", [], None
         full = reporter.analyze_full(path)
         main, _ = split(full)
         st = {"ctx": full.get("outline_ctx"), "full": {k: v for k, v in full.items() if k not in ("outline_ctx", "maps")}}
-        choices = [(i["plain"], i["label"]) for i in main]  # weak signals stay in More details
-        first = choices[0][1] if choices else None
-        img, cap = show(first, True, st) if first else (None, "")
-        return (render_main(st["full"], first), gr.update(choices=choices, value=first, visible=bool(choices)), img, cap,
-                render_details(st["full"]), full["text"], full["rows"], st)
-
-    def pick_changed(cls, outline, st):
-        img, cap = show(cls, outline, st)
-        return img, cap, (render_main(st["full"], cls) if st else EMPTY)
+        return (render_main(st["full"]), xray(st), render_details(st["full"]), full["text"], full["rows"], st)
 
     old = "css" in inspect.signature(gr.Blocks.__init__).parameters  # Gradio < 6 takes css/theme on Blocks
     with gr.Blocks(title="ChestXStudio", **({"css": CSS, "theme": gr.themes.Base()} if old else {})) as demo:
@@ -199,13 +191,10 @@ def build_ui(reporter) -> gr.Blocks:
         with gr.Row(equal_height=False):
             with gr.Column(scale=1, min_width=360):
                 image = gr.Image(show_label=False, type="pil", height=560, interactive=False, elem_id="xray-image")
-                caption = gr.Markdown("", elem_id="caption")
                 upload = gr.File(label="Upload a chest X-ray (PNG, JPG or DICOM)", type="filepath", elem_id="upload",
                                  file_types=[".png", ".jpg", ".jpeg", ".dcm", ".dicom"])
             with gr.Column(scale=1, min_width=360):
                 main = gr.HTML(EMPTY)
-                pick = gr.Radio(label="Show on the image", choices=[], visible=False, elem_id="pick")
-                outline = gr.Checkbox(value=True, label="Show outline")
                 with gr.Accordion("More details", open=False, elem_id="details"):
                     details = gr.HTML("")
                     with gr.Accordion("For researchers", open=False):
@@ -213,9 +202,7 @@ def build_ui(reporter) -> gr.Blocks:
                         table = gr.Dataframe(headers=["Finding", "Score", "Strict thr.", "Listing thr.", "Status"],
                                              label="All scores", wrap=True)
         gr.HTML(FOOT)
-        upload.change(run, inputs=upload, outputs=[main, pick, image, caption, details, report, table, state])
-        pick.change(pick_changed, inputs=[pick, outline, state], outputs=[image, caption, main])
-        outline.change(show, inputs=[pick, outline, state], outputs=[image, caption])
+        upload.change(run, inputs=upload, outputs=[main, image, details, report, table, state])
     return demo
 
 
