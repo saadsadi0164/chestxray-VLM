@@ -57,7 +57,7 @@ PLAIN_NAMES = {
 SHARE_TARGET = 0.5      # outline = fewest patches carrying 50% of the spatial score (fixed, not tuned)
 SPREAD_FRACTION = 0.25  # needing > 25% of the image for half the score = no focused area -> no outline
 MAX_REGIONS = 3         # more separate pieces than this = scattered -> no outline
-OUTLINE_RGB = (255, 196, 0)
+OUTLINE_RGB = (245, 183, 59)  # design accent #F5B73B
 
 
 def evidence_region(map_logits: np.ndarray, valid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, float]:
