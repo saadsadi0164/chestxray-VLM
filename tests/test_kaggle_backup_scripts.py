@@ -1081,11 +1081,66 @@ exit 0
             self.assertNotIn("--chestx-det-labels-json", b3)
             self.assertFalse(any(c and c[0] == "execution/quality_filter.py" for c in self._read_recorded_calls(call_log)))
             self.assertEqual(b3[b3.index("--chexpert-u-ones") + 1], "Atelectasis,Edema")
-            env["STUDY"] = "5"
+            env["STUDY"] = "6"  # Study 5 became a valid study on 2026-12-11; 6 is the unknown example now
             bad = self._run_stage("check", env)
             self.assertEqual(bad.returncode, 2)
-            self.assertIn("STUDY must be 3 or 4", bad.stderr)
+            self.assertIn("STUDY must be 3, 4 or 5", bad.stderr)
 
+    def test_23_study5_selector_drops_chestxdet_and_passes_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            call_log = root / "calls.jsonl"
+            fake_py = _make_recording_python(root / "bin", call_log)
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            env["STUDY"] = "5"
+            for k in ("RSNA_DIR", "SIIM_FULL_DIR", "FISABIO_LABELS_DIR", "FISABIO_IMAGES_DIR"):
+                (root / k).mkdir()
+                env[k] = str(root / k)
+            for k, f in (("RSNA_DIR", "stage_2_detailed_class_info.csv"), ("SIIM_FULL_DIR", "train-rle.csv"),
+                         ("FISABIO_LABELS_DIR", "train_study_level.csv"), ("FISABIO_LABELS_DIR", "train_image_level.csv")):
+                (root / k / f).write_text("x\n")
+            (root / "map.json").write_text("[]")
+            env["RSNA_MAPPING_JSON"] = str(root / "map.json")
+            res = self._run_stage("data", env)  # no CHESTXDET_DIR needed
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            calls = self._read_recorded_calls(call_log)
+            b = [c for c in calls if c and c[0] == "execution/build_rulebook_dataset.py"][0]
+            self.assertEqual(b[b.index("--max-chexpert") + 1], "140000")
+            self.assertEqual(b[b.index("--chexpert-fresh-after-patient") + 1], "15810")
+            self.assertIn("--padchest-unmapped-fix", b)
+            self.assertIn("--chexpert-jpeg-cache", b)
+            self.assertNotIn("--chestx-det-official-dir", b)
+            self.assertNotIn("chestx-det=0", b)
+            tw = [c for c in calls if c and c[0] == "execution/remove_val_twins.py"][0]
+            self.assertEqual([tw[i + 1] for i, x in enumerate(tw) if x == "--train-source"], ["NIH-CXR14", "RSNA"])
+            self.assertEqual(len([c for c in calls if c and c[0] == "execution/quality_filter.py"]), 2)
+            res = self._run_stage("recalibrate", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            rc = [c for c in self._read_recorded_calls(call_log) if c and c[0] == "execution/recalibrate_two_stage.py"][0]
+            self.assertIn("--exclude-uncertain", rc)
+            self.assertEqual(rc[rc.index("--decision-rule") + 1], "directives/STUDY5_PREREG.md")
+
+
+    def test_24_restore_links_images_from_prev_images_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_py = _make_recording_python(root / "bin", root / "calls.jsonl")
+            _create_fake_locked_dir(root / "locked_input")
+            env = self._base_env(root, fake_py)
+            s1, s2 = root / "s1", root / "s2"
+            (s1 / "vision_images" / "chexpert").mkdir(parents=True)
+            (s1 / "vision_images" / "chexpert" / "a.jpg").write_bytes(b"x")
+            (s2 / "vision_train").mkdir(parents=True)
+            (s2 / "vision_train" / "last_state.pt").write_bytes(b"x")
+            (s2 / "vision_dataset").mkdir()
+            env["PREV_DIR"], env["PREV_IMAGES_DIR"] = str(s2), str(s1)
+            res = self._run_stage("restore", env)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            img = Path(env["IMG_DIR"])
+            self.assertTrue(img.is_symlink())
+            self.assertTrue((img / "chexpert" / "a.jpg").is_file())
+            self.assertTrue((Path(env["WORK"]) / "vision_train" / "last_state.pt").is_file())
 
 if __name__ == "__main__":
     unittest.main()

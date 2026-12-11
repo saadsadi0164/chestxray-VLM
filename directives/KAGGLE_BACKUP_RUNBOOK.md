@@ -306,3 +306,13 @@ adds a "Backup Vision Core" mode that runs exactly the tested path (Vision Core 
 2. Put it in `results-2/study4_app/` next to `thresholds.json` and `go_no_go_calibrated.json`.
 3. `BACKUP_MODEL_DIR=<path>/results-2/study4_app python app.py`, choose the "Backup Vision Core" mode.
 The app shows NOT VALIDATED and refuses any other weights. Do not run the locked test with this folder.
+
+## Study 5 (`directives/STUDY5_PREREG.md`)
+Same inputs as Study 4 except `CHESTXDET_DIR`/`CHESTXDET_JSON` (not used). `STUDY=5` sets everything else.
+- **Session 1 (CPU):** `STUDY=5` `STAGE=check`, then `STAGE=data`, with NO `RUN_DEADLINE_UNIX` (the build may take most of the 12 h). Save version.
+- **Session 2 (GPU 2xT4):** attach session 1 output; `PREV_DIR=<session 1>` `STAGE=restore`, then `STAGE=train`
+  (stops cleanly at the 11 h limit and keeps `last_state.pt`). Save version.
+- **Session 3 (GPU):** attach sessions 1 and 2; `PREV_DIR=<session 2> PREV_IMAGES_DIR=<session 1>` `STAGE=restore`,
+  then `STAGE=train` (resumes), `STAGE=calibrate`, `STAGE=recalibrate`. `vision_calib_2s/go_no_go_calibrated.json`
+  decides. If training is still not finished, save and repeat session 3 with the newest output as `PREV_DIR`.
+- **Session 4 (only after PASS_VALIDATION and review with the owner):** `STAGE=restore` then `STAGE=test`.

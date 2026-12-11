@@ -79,16 +79,18 @@ def _load_dicom_float32(path: Path) -> np.ndarray:
     if slope is not None or intercept is not None:
         arr = arr * (slope if slope is not None else 1.0) + (intercept if intercept is not None else 0.0)
 
-    photometric = str(getattr(ds, "PhotometricInterpretation", "")).strip().upper()
-    if photometric == "MONOCHROME1":
-        arr = float(arr.max()) + float(arr.min()) - arr
-
+    # Window in stored-value space first, then invert MONOCHROME1 (2026-12-11 fix: inverting first moved
+    # the pixels out of the window and clipped most of the image). MONOCHROME2 files are unchanged.
     wc = _first_numeric(getattr(ds, "WindowCenter", None))
     ww = _first_numeric(getattr(ds, "WindowWidth", None))
     if wc is not None and ww is not None and ww > 0:
         low = wc - ww / 2.0
         high = wc + ww / 2.0
         arr = np.clip(arr, low, high)
+
+    photometric = str(getattr(ds, "PhotometricInterpretation", "")).strip().upper()
+    if photometric == "MONOCHROME1":
+        arr = float(arr.max()) + float(arr.min()) - arr
 
     return arr.astype(np.float32)
 
@@ -226,6 +228,27 @@ def resize_dicom_float32_aspect(
         resample = getattr(Image, "Resampling", Image).BILINEAR
         f_img = f_img.resize((new_w, new_h), resample)
     return f_img, new_w, new_h
+
+
+def save_aspect_jpeg_or_png(
+    pil_img: Image.Image,
+    out_path: str | os.PathLike[str],
+    max_dim: int = 512,
+    quality: int = 95,
+) -> tuple[str, int, int]:
+    """
+    Study 5 disk fix: the same aspect-kept max-`max_dim` resize as `save_lossless_aspect_image`, saved as a
+    quality-95 grayscale JPEG when the image is 8-bit (CheXpert's source files are JPEGs already, so this adds
+    almost nothing to their compression); any 16-bit or other image is still saved as a lossless PNG.
+    """
+    resized_img, new_w, new_h = resize_lossless_aspect_image(pil_img, max_dim=max_dim)
+    if resized_img.mode not in ("L", "RGB"):
+        return save_lossless_aspect_image(pil_img, Path(out_path).with_suffix(".png"), max_dim=max_dim)
+    out_p = Path(out_path).with_suffix(".jpg")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    if not out_p.exists():
+        resized_img.convert("L").save(out_p, format="JPEG", quality=int(quality))
+    return str(out_p), new_w, new_h
 
 
 def save_lossless_aspect_image(

@@ -50,7 +50,8 @@ def _read_json(p: Path) -> dict[str, Any]:
 
 
 def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=(), suppress_min_positives=None,
-                      t_grid=None, report_rule: str = TWO_STAGE_RULE) -> dict[str, Any]:
+                      t_grid=None, report_rule: str = TWO_STAGE_RULE, exclude_uncertain: bool = False,
+                      decision_rule: str | None = None) -> dict[str, Any]:
     if report_rule not in TWO_STAGE_RULES:
         raise RecalibrationError(f"Unknown report rule {report_rule!r}")
     # Images are not needed (saved probabilities only) and the Kaggle cleanup stage deletes them; the split file
@@ -82,7 +83,8 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
         studies = [studies[i] for i in keep]
         probs = probs[keep]
     suppressed = choose_suppressed_classes(studies, suppress_min_positives) if suppress_min_positives else []
-    res = select_two_stage_crossfit(studies, probs, suppressed=suppressed, t_grid=t_grid, report_rule=report_rule)
+    res = select_two_stage_crossfit(studies, probs, suppressed=suppressed, t_grid=t_grid, report_rule=report_rule,
+                                    exclude_uncertain=exclude_uncertain)
 
     out_p.mkdir(parents=True, exist_ok=True)
     hashes = {"vision_core_pt_sha256": ckpt_sha,
@@ -99,8 +101,9 @@ def run_recalibration(train_output_dir, calib_dir, out_dir, operating_sources=()
         "overall": "PASS_VALIDATION" if res["feasible"] else "FAIL",
         "status": res.get("status"),
         "note": "Validation results do not replace the test run.",
-        "amendment": "STUDY3_AMENDMENT_A.md" if report_rule == TWO_STAGE_RULE else "STUDY4_PREREG.md",
+        "amendment": decision_rule or ("STUDY3_AMENDMENT_A.md" if report_rule == TWO_STAGE_RULE else "STUDY4_PREREG.md"),
         "report_rule": report_rule,
+        "exclude_uncertain": bool(exclude_uncertain),
         "gate_rule": "test_aligned_v1",
         "test_aligned_gate": {
             "binding": True,
@@ -137,9 +140,14 @@ def main(argv=None) -> int:
     ap.add_argument("--suppress-classes-below", type=int, default=SUPPRESS_MIN_POSITIVES_DEFAULT)
     ap.add_argument("--report-rule", choices=TWO_STAGE_RULES, default=TWO_STAGE_RULE,
                     help="two_stage_f1_v1 (Study 3 Amendment A) or two_stage_f1_parent_v1 (Study 4 Rule 1)")
+    ap.add_argument("--exclude-uncertain", action="store_true",
+                    help="Study 5: uncertain (class, study) pairs are left out of listing-threshold fits and precision")
+    ap.add_argument("--decision-rule", default=None, help="Pre-registration file recorded as 'amendment'")
     args = ap.parse_args(argv)
     res = run_recalibration(args.train_output_dir, args.calib_dir, args.out_dir, tuple(args.operating_source),
-                            args.suppress_classes_below, report_rule=args.report_rule)
+                            args.suppress_classes_below, report_rule=args.report_rule,
+                            exclude_uncertain=args.exclude_uncertain,
+                            decision_rule=(args.decision_rule.split("/")[-1] if args.decision_rule else None))
     g = res["go_no_go_calibrated"]["test_aligned_gate"]
     ta = g.get("chosen_test_aligned") or {}
     print(f"[Two-stage] overall={res['go_no_go_calibrated']['overall']} t={g.get('chosen_t')} "

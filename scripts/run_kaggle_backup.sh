@@ -22,8 +22,18 @@ case "${STUDY}" in
      # Fixed in STUDY4_PREREG.md from Study 3's data (highest CheXpert patient used: 15810): calibration patients
      # are never Study 2/3 patients, and the CheXpert stream is long enough to reach them.
      CHEXPERT_FRESH_AFTER_PATIENT=15810; MAX_CHEXPERT=75000 ;;
-  *) echo "ERROR: STUDY must be 3 or 4 (got '${STUDY}')." >&2; exit 2 ;;
+  5) # directives/STUDY5_PREREG.md: Study 4 rules + bug fixes + more CheXpert; ChestX-Det training dropped
+     # (no NIH patient IDs, so locked-test patients could not be excluded); uncertain/unannotated labels are
+     # left out of listing-threshold fits.
+     U_ONES="Atelectasis,Edema,Cardiomegaly,Enlarged Cardiomediastinum"; PARENT_FLAG=(--parent-ecm-from-cardiomegaly)
+     REPORT_RULE="two_stage_f1_parent_v1"; DECISION_RULE="directives/STUDY5_PREREG.md"
+     CHEXPERT_FRESH_AFTER_PATIENT=15810; MAX_CHEXPERT=140000
+     PADCHEST_FIX=(--padchest-unmapped-fix --chexpert-jpeg-cache); RECAL_EXTRA=(--exclude-uncertain --decision-rule "${DECISION_RULE}")
+     USE_CHESTXDET=0 ;;
+  *) echo "ERROR: STUDY must be 3, 4 or 5 (got '${STUDY}')." >&2; exit 2 ;;
 esac
+PADCHEST_FIX=(${PADCHEST_FIX[@]+"${PADCHEST_FIX[@]}"}); RECAL_EXTRA=(${RECAL_EXTRA[@]+"${RECAL_EXTRA[@]}"})
+USE_CHESTXDET="${USE_CHESTXDET:-1}"
 TEST_DIR="${TEST_DIR:-${WORK}/vision_test}"
 LOCKED_DIR="${LOCKED_DIR:-/kaggle/input/chestxray-locked-testset}"
 V31_JSON="${V31_JSON:-/kaggle/input/chestxray-v31-outputs/v3_test.json}"
@@ -373,38 +383,40 @@ stage_data() {
   local -a SIIM_FLAGS=(--siim-pneumo)
   # RSNA rows are NIH patients too: a flagged RSNA image removes that whole NIH patient (Study 4).
   local -a STUDY4_EXPAND=()
-  if [[ "${STUDY}" == "4" ]]; then STUDY4_EXPAND=(--expand-patient-source rsna); fi
+  if (( STUDY >= 4 )); then STUDY4_EXPAND=(--expand-patient-source rsna); fi
   local -a S4_FLAGS=()
-  if [[ "${STUDY}" == "4" ]]; then
+  if (( STUDY >= 4 )); then
     local missing=""
     [[ -d "${RSNA_DIR:-}" ]] || missing+=" RSNA_DIR"
     [[ -f "${RSNA_MAPPING_JSON:-}" ]] || missing+=" RSNA_MAPPING_JSON"
     [[ -d "${SIIM_FULL_DIR:-}" ]] || missing+=" SIIM_FULL_DIR"
-    [[ -d "${CHESTXDET_DIR:-}" ]] || missing+=" CHESTXDET_DIR"
+    if [[ "${USE_CHESTXDET}" == "1" ]]; then [[ -d "${CHESTXDET_DIR:-}" ]] || missing+=" CHESTXDET_DIR"; fi
     [[ -d "${FISABIO_LABELS_DIR:-}" ]] || missing+=" FISABIO_LABELS_DIR"
     [[ -d "${FISABIO_IMAGES_DIR:-}" ]] || missing+=" FISABIO_IMAGES_DIR"
     if [[ -n "${missing}" ]]; then
-      echo "ERROR: STUDY=4 needs these inputs (see KAGGLE_BACKUP_RUNBOOK.md):${missing}" >&2
+      echo "ERROR: STUDY=${STUDY} needs these inputs (see KAGGLE_BACKUP_RUNBOOK.md):${missing}" >&2
       return 1
     fi
     SIIM_FLAGS=(--siim-full-dir "${SIIM_FULL_DIR}" --siim-exclude-manifest "${RESOLVED_LOCKED_DIR}/test_manifest.jsonl")
     S4_FLAGS=(--rsna-dir "${RSNA_DIR}" --rsna-mapping-json "${RSNA_MAPPING_JSON}" --source-val-ratio rsna=0
-              --chestx-det-official-dir "${CHESTXDET_DIR}" --source-val-ratio chestx-det=0
               --fisabio-labels-dir "${FISABIO_LABELS_DIR}" --fisabio-images-dir "${FISABIO_IMAGES_DIR}"
               --source-val-ratio fisabio=0 --supplementary-out "${DATA_DIR}/supplementary_pneumonia.jsonl")
-    if [[ -n "${CHESTXDET_JSON:-}" ]]; then
-      S4_FLAGS+=(--chestx-det-labels-json "${CHESTXDET_JSON}")
+    if [[ "${USE_CHESTXDET}" == "1" ]]; then
+      S4_FLAGS+=(--chestx-det-official-dir "${CHESTXDET_DIR}" --source-val-ratio chestx-det=0)
+      if [[ -n "${CHESTXDET_JSON:-}" ]]; then
+        S4_FLAGS+=(--chestx-det-labels-json "${CHESTXDET_JSON}")
+      fi
     fi
     # Fail in minutes, not hours: the label files every Study 4 loader needs must exist before streaming starts.
     local f
     for f in "${RSNA_DIR}:stage_2_detailed_class_info.csv" "${SIIM_FULL_DIR}:train-rle.csv" \
              "${FISABIO_LABELS_DIR}:train_study_level.csv" "${FISABIO_LABELS_DIR}:train_image_level.csv"; do
       if [[ -z "$(find -L "${f%%:*}" -name "${f##*:}" -print -quit 2>/dev/null)" ]]; then
-        echo "ERROR: STUDY=4 input ${f%%:*} has no ${f##*:}" >&2
+        echo "ERROR: STUDY=${STUDY} input ${f%%:*} has no ${f##*:}" >&2
         return 1
       fi
     done
-    if [[ -z "${CHESTXDET_JSON:-}" && -z "$(find -L "${CHESTXDET_DIR}" -iname 'ChestX_Det_train.json' -print -quit 2>/dev/null)" ]]; then
+    if [[ "${USE_CHESTXDET}" == "1" && -z "${CHESTXDET_JSON:-}" && -z "$(find -L "${CHESTXDET_DIR}" -iname 'ChestX_Det_train.json' -print -quit 2>/dev/null)" ]]; then
       echo "ERROR: ChestX-Det train labels not found; set CHESTXDET_JSON (see KAGGLE_BACKUP_RUNBOOK.md)" >&2
       return 1
     fi
@@ -479,6 +491,7 @@ stage_data() {
     --max-chexpert "${MAX_CHEXPERT}" \
     --max-padchest 10000 \
     --chexpert-u-ones "${U_ONES}" \
+    ${PADCHEST_FIX[@]+"${PADCHEST_FIX[@]}"} \
     ${PARENT_FLAG[@]+"${PARENT_FLAG[@]}"} \
     --defer-chexpert-u-ones \
     --chexpert-fresh-after-patient "${CHEXPERT_FRESH_AFTER_PATIENT}" \
@@ -552,7 +565,8 @@ if exact > 0 or near > 0:
   # Study 2: SIIM validation images are NIH radiographs without NIH patient IDs; NIH training patients with a
   # twin of one are removed from training (validation is never changed).
   local -a twin_train=(--train-source NIH-CXR14)
-  [[ "${STUDY}" == "4" ]] && twin_train+=(--train-source RSNA --train-source ChestX-Det)
+  if (( STUDY >= 4 )); then twin_train+=(--train-source RSNA); fi
+  if (( STUDY >= 4 )) && [[ "${USE_CHESTXDET}" == "1" ]]; then twin_train+=(--train-source ChestX-Det); fi
   "${PYTHON_BIN}" execution/remove_val_twins.py --data-dir "${DATA_DIR}" --val-source SIIM ${twin_train[@]+"${twin_train[@]}"}
   if [[ ! -s "${DATA_DIR}/val_twin_removed.json" ]]; then
     echo "ERROR: the validation-twin check did not write ${DATA_DIR}/val_twin_removed.json" >&2
@@ -560,7 +574,7 @@ if exact > 0 or near > 0:
   fi
 
   # Study 4 rule 5: data-quality filter (unreadable/blank images, contradictory duplicate labels, train=val images).
-  if [[ "${STUDY}" == "4" ]]; then
+  if (( STUDY >= 4 )); then
     "${PYTHON_BIN}" execution/quality_filter.py --data-dir "${DATA_DIR}"
     if [[ ! -s "${DATA_DIR}/quality_filter.json" ]]; then
       echo "ERROR: the quality filter did not write ${DATA_DIR}/quality_filter.json" >&2
@@ -571,6 +585,16 @@ if exact > 0 or near > 0:
   fi
 
   du -sh "${IMG_DIR}" 2>/dev/null | awk '{print "[Disk] image cache " $1}' || true
+  # Study 5: Kaggle saves at most ~20 GB of a session's output; a bigger data session would save partially.
+  if (( STUDY >= 5 )); then
+    local out_kb
+    out_kb="$(du -sk "${WORK}" 2>/dev/null | awk '{print $1}')"
+    echo "[Disk] session output ${out_kb:-?} KB (limit for saving: ${MAX_OUTPUT_GB:-19} GB)"
+    if [[ -n "${out_kb}" ]] && (( out_kb > ${MAX_OUTPUT_GB:-19} * 1024 * 1024 )); then
+      echo "ERROR: the data session output is over ${MAX_OUTPUT_GB:-19} GB and would not save completely." >&2
+      return 1
+    fi
+  fi
   check_free_disk_gb "${MIN_FREE_GB_TRAIN}"
   stage_preflight
 }
@@ -750,7 +774,7 @@ stage_recalibrate() {
     --operating-source PadChest-GR \
     --operating-source SIIM \
     --suppress-classes-below 10 \
-    --report-rule "${REPORT_RULE}" || rc=$?
+    --report-rule "${REPORT_RULE}" ${RECAL_EXTRA[@]+"${RECAL_EXTRA[@]}"} || rc=$?
   if [[ "${rc}" -ne 0 && "${rc}" -ne 1 ]]; then
     echo "ERROR: re-calibration failed (exit code ${rc})." >&2
     return "${rc}"
@@ -799,7 +823,7 @@ print("DECISION:", dec.get("decision"))
 ' "${TEST_DIR}/decision.json"
 
   # Study 4: supplementary pneumonia check on held-out RSNA/FISABIO patients (report-only, after the decision).
-  if [[ "${STUDY}" == "4" ]]; then
+  if (( STUDY >= 4 )); then
     "${PYTHON_BIN}" execution/supplementary_eval.py \
       --train-output-dir "${TRAIN_DIR}" \
       --calib-dir "${CALIB2_DIR}" \
@@ -865,6 +889,17 @@ stage_restore() {
     fi
   done
 
+  # Study 5: a training-resume session restores PREV_DIR = the previous training session's output (whose image
+  # link does not survive saving) and links the image cache from PREV_IMAGES_DIR = the data session's output.
+  if [[ ! -d "${IMG_DIR}" && -n "${PREV_IMAGES_DIR:-}" ]]; then
+    if [[ ! -d "${PREV_IMAGES_DIR}/vision_images" ]]; then
+      echo "ERROR: PREV_IMAGES_DIR has no vision_images: ${PREV_IMAGES_DIR}" >&2
+      return 1
+    fi
+    rm -f -- "${IMG_DIR}"  # a dangling link saved by the previous session
+    ln -s "${PREV_IMAGES_DIR}/vision_images" "${IMG_DIR}"
+    echo "Linked ${PREV_IMAGES_DIR}/vision_images -> ${IMG_DIR} (read-only image cache, not copied)"
+  fi
   if [[ ! -d "${IMG_DIR}" ]]; then
     echo "NOTE: no ${IMG_DIR} restored (removed by STAGE=cleanup); only STAGE=test can follow, which needs no training images."
   elif [[ -f "${DATA_DIR}/train.jsonl" || -f "${DATA_DIR}/val.jsonl" ]]; then

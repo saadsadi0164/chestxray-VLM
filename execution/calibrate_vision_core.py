@@ -194,6 +194,13 @@ def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[s
             )
         cleaned_labels.add(lbl)
     gt_findings = sorted(cleaned_labels)
+    raw_unc: list[Any] = []
+    for key in ("uncertain_labels", "unannotated_labels"):
+        val = rec.get(key) or []
+        if not isinstance(val, list):
+            raise CalibrationInputError(f"val_calib row {idx}: '{key}' must be a list")
+        raw_unc += val
+    gt_uncertain = sorted({u for u in raw_unc if isinstance(u, str) and u in AUX_CLASS_TO_IDX} - cleaned_labels - {"Normal"})
 
     raw_img = rec.get("image_path")
     if not isinstance(raw_img, str) or not raw_img.strip():
@@ -221,6 +228,7 @@ def _normalize_record_study(rec: dict[str, Any], idx: int, seen_study_ids: set[s
         "image_path": raw_img,
         "gt_findings": gt_findings,
         "gt_is_normal": len(gt_findings) == 0,
+        "gt_uncertain": gt_uncertain,
     }
 
 
@@ -438,6 +446,7 @@ def collect_val_calib_probabilities(
                 "patient_id": study["patient_id"],
                 "source": study["source"],
                 "labels": list(study["gt_findings"]),
+                "uncertain_labels": list(study.get("gt_uncertain", [])),
                 "probabilities": prob_map,
             })
 

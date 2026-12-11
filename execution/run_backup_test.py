@@ -357,8 +357,9 @@ def build_preregistration_record(
 # cases in the deciding set; the all-present-findings macro is reported as non-deciding.
 STUDY2_MIN_CLASS_SUPPORT = 5
 STUDY2_PREREG_FILENAME = "STUDY2_PREREG.md"
-# Studies 3 and 4 decide on the same 175-study subset with the same rule.
-SUBSET_PREREG_FILENAMES = (STUDY2_PREREG_FILENAME, "STUDY3_PREREG.md", "STUDY3_AMENDMENT_A.md", "STUDY4_PREREG.md")
+# Studies 3, 4 and 5 decide on the same 175-study subset with the same rule.
+SUBSET_PREREG_FILENAMES = (STUDY2_PREREG_FILENAME, "STUDY3_PREREG.md", "STUDY3_AMENDMENT_A.md", "STUDY4_PREREG.md",
+                           "STUDY5_PREREG.md")
 
 
 def _exact_macro_sensitivity(summary: dict[str, Any], min_support: int = 1) -> float:

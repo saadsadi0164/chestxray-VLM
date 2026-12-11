@@ -65,8 +65,15 @@ def score_two_stage(studies: Sequence[dict[str, Any]], probs: np.ndarray, gate: 
     return out
 
 
+def _scored(st: dict[str, Any], c: str, exclude_uncertain: bool) -> bool:
+    """Study 5 scoring fix: with `exclude_uncertain`, a study whose label for `c` is uncertain (CheXpert "1",
+    incl. U-One classes in validation) is left out of that class's precision/threshold counts instead of
+    counting as a certain negative. Positives are never uncertain, so sensitivity is unaffected."""
+    return not (exclude_uncertain and c in st.get("gt_uncertain", ()))
+
+
 def fit_finding_thresholds(studies: Sequence[dict[str, Any]], probs: np.ndarray, ref_probs: np.ndarray,
-                           gate: dict[str, float | None]) -> dict[str, float | None]:
+                           gate: dict[str, float | None], exclude_uncertain: bool = False) -> dict[str, float | None]:
     """Per-class F1-optimal listing thresholds among gate-flagged studies (see module docstring)."""
     gate_arr = np.array([np.inf if gate[c] is None else gate[c] for c in FINDING_CLASSES])
     flagged = (probs >= gate_arr[None, :]).any(axis=1)
@@ -79,13 +86,15 @@ def fit_finding_thresholds(studies: Sequence[dict[str, Any]], probs: np.ndarray,
             out[c] = None
             continue
         y = np.array([c in st["gt_findings"] for st in fl_studies], dtype=bool)
+        keep = np.array([_scored(st, c, exclude_uncertain) for st in fl_studies], dtype=bool)
+        y = y[keep]
         if int(y.sum()) < MIN_FINDING_POSITIVES:
             out[c] = gate[c]
             continue
         best = (-1.0, -np.inf, gate[c])
         for g in Z_GRID:
             thr = z_thr[g][c]
-            pred = fp_probs[:, j] >= thr
+            pred = fp_probs[keep, j] >= thr
             tp = int((pred & y).sum())
             fp = int((pred & ~y).sum())
             fn = int((~pred & y).sum())
@@ -96,7 +105,8 @@ def fit_finding_thresholds(studies: Sequence[dict[str, Any]], probs: np.ndarray,
     return out
 
 
-def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str, Any]],
+                   exclude_uncertain: bool = False) -> dict[str, Any]:
     """Report-only: how often a listed finding is really there (in abnormal studies), overall and per finding."""
     listed, tp, n = 0, 0, []
     per: dict[str, list[int]] = {c: [0, 0] for c in DECIDING_FINDINGS}
@@ -105,6 +115,8 @@ def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str,
             continue
         n.append(len(rec["pred_findings"]))
         for c in set(rec["pred_findings"]) & set(DECIDING_FINDINGS):
+            if not _scored(st, c, exclude_uncertain):
+                continue
             hit = int(c in st["gt_findings"])
             listed += 1
             tp += hit
@@ -117,7 +129,7 @@ def _listing_stats(scored: Sequence[dict[str, Any]], studies: Sequence[dict[str,
 
 def select_two_stage_crossfit(studies: Sequence[dict[str, Any]], probs: np.ndarray,
                               suppressed: Sequence[str] = (), t_grid: Sequence[float] | None = None,
-                              report_rule: str = TWO_STAGE_RULE) -> dict[str, Any]:
+                              report_rule: str = TWO_STAGE_RULE, exclude_uncertain: bool = False) -> dict[str, Any]:
     """
     Patient 2-fold cross-fitting (`calib-fold-v1`): for each t, gate and listing thresholds are fitted on one
     fold (listing thresholds nested inside the fold) and the other fold is scored; the out-of-fold reports are
@@ -143,15 +155,17 @@ def select_two_stage_crossfit(studies: Sequence[dict[str, Any]], probs: np.ndarr
             if len(ref) < 2 or len(ev_idx) == 0:
                 raise ValueError(f"Fold {fit_f} has too few normal studies or fold {eval_f} is empty")
             gate = apply_suppression(compute_max_z_thresholds(ref, t), suppressed)
-            finding = fit_finding_thresholds([studies[i] for i in fit_idx], probs[fit_idx], ref, gate)
+            finding = fit_finding_thresholds([studies[i] for i in fit_idx], probs[fit_idx], ref, gate,
+                                             exclude_uncertain=exclude_uncertain)
             for i, rec in zip(ev_idx, score_two_stage([studies[i] for i in ev_idx], probs[ev_idx], gate, finding, parents)):
                 oof[i] = rec
         ta = test_aligned_metrics(oof, studies)
         reasons = _test_aligned_reasons(ta)
-        entries.append({"t": t, "test_aligned": ta, "listing": _listing_stats(oof, studies),
+        entries.append({"t": t, "test_aligned": ta, "listing": _listing_stats(oof, studies, exclude_uncertain),
                         "feasible": not reasons, "infeasibility_reasons": reasons})
     feasible = [e for e in entries if e["feasible"]]
     res: dict[str, Any] = {"report_rule": report_rule, "gate_rule": "test_aligned_v1",
+                           "exclude_uncertain": bool(exclude_uncertain),
                            "suppressed_classes": sorted(suppressed), "grid": entries,
                            "feasible": bool(feasible)}
     if not feasible:
@@ -161,7 +175,7 @@ def select_two_stage_crossfit(studies: Sequence[dict[str, Any]], probs: np.ndarr
     best = max(feasible, key=lambda e: (e["test_aligned"]["macro_sensitivity_10"], e["t"]))
     ref_all = probs[normal]
     gate = apply_suppression(compute_max_z_thresholds(ref_all, best["t"]), suppressed)
-    finding = fit_finding_thresholds(list(studies), probs, ref_all, gate)
+    finding = fit_finding_thresholds(list(studies), probs, ref_all, gate, exclude_uncertain=exclude_uncertain)
     res.update({"status": "OK", "chosen_t": best["t"], "chosen_entry": best,
                 "gate_thresholds": gate, "finding_thresholds": finding})
     return res

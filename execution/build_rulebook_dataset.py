@@ -33,7 +33,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from execution.analyze_xray import SYSTEM_RULEBOOK, SYSTEM_RULEBOOK_V3
@@ -635,8 +635,13 @@ def _save_resized_image(
     out_path: Path,
     image_size: int = 512,
     vision_cache: bool = False,
+    jpeg_cache: bool = False,
 ) -> str:
-    """Saves either a 512x512 normalized RGB JPEG or a lossless aspect-kept max-512px PNG."""
+    """Saves either a 512x512 normalized RGB JPEG or a lossless aspect-kept max-512px PNG
+    (`jpeg_cache`, Study 5: the same aspect-kept cache as a quality-95 JPEG for 8-bit images)."""
+    if vision_cache and jpeg_cache:
+        from execution.preprocess import save_aspect_jpeg_or_png
+        return save_aspect_jpeg_or_png(pil_img, out_path, max_dim=512)[0]
     if vision_cache:
         png_path = Path(out_path).with_suffix(".png")
         saved_path, _, _ = save_lossless_aspect_image(pil_img, png_path, max_dim=512)
@@ -1066,6 +1071,7 @@ def load_chexpert_hf(
     u_ones: tuple[str, ...] = (),
     defer_u_ones: bool = False,
     fresh_after_patient: int | None = None,
+    jpeg_cache: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams danjacobellis/chexpert with verified HuggingFace ClassLabel mapping:
@@ -1138,6 +1144,7 @@ def load_chexpert_hf(
             out_img_dir / f"chexpert_{idx:06d}.jpg",
             image_size,
             vision_cache=vision_cache,
+            jpeg_cache=jpeg_cache,
         )
         raw_path = str(row.get("Path") or row.get("path") or "")
         pat_match = re.search(r"patient\d+", raw_path, flags=re.IGNORECASE)
@@ -1165,6 +1172,39 @@ def load_chexpert_hf(
     return records
 
 
+# Study 5 (STUDY5_PREREG.md): PadChest labels the generic mapping misses. Aliases map them to a class;
+# every other unmapped label marks the classes it could stand for as unannotated (no target-0 gradient,
+# and left out of validation scoring with --exclude-uncertain) instead of training them as negatives.
+PADCHEST_ALIASES = {
+    "infiltrates": "Infiltration", "alveolar pattern": "Lung Opacity", "increased density": "Lung Opacity",
+    "ground glass pattern": "Lung Opacity", "mediastinal enlargement": "Enlarged Cardiomediastinum",
+    "nsg tube": "Support Devices", "electrical device": "Support Devices",
+}
+PADCHEST_UNMAPPED_RELATED = {
+    "hilar enlargement": ("Enlarged Cardiomediastinum",),
+    "heart insufficiency": ("Cardiomegaly", "Edema", "Effusion"),
+    "costophrenic angle blunting": ("Effusion",),
+    "vascular redistribution": ("Edema", "Lung Opacity"),
+}
+# Unmapped labels not listed above mask the lung-opacity family (they may describe an opacity) unless they
+# are clearly about bone, spine or the aortic wall.
+PADCHEST_OPACITY_FAMILY = ("Lung Opacity", "Pneumonia", "Consolidation", "Atelectasis", "Infiltration", "Edema")
+PADCHEST_UNRELATED_WORDS = ("scoliosis", "kyphosis", "vertebra", "spond", "osteo", "aortic elongation",
+                            "aortic atheromatosis", "aortic button", "sternotomy", "humeral", "clavic",
+                            "rib", "dextrocardia", "suboptimal", "exclude", "chronic changes")
+
+
+def padchest_unannotated_for(unmapped: Sequence[str], positives: set[str]) -> list[str]:
+    out: set[str] = set()
+    for part in unmapped:
+        low = part.strip().lower()
+        if low in PADCHEST_UNMAPPED_RELATED:
+            out.update(PADCHEST_UNMAPPED_RELATED[low])
+        elif not any(re.search(r"\b" + re.escape(w), low) for w in PADCHEST_UNRELATED_WORDS):  # word starts only
+            out.update(PADCHEST_OPACITY_FAMILY)
+    return sorted(out - positives)
+
+
 def load_padchest_gr_hf(
     max_samples: int | None = None,
     img_cache_dir: str = "./.tmp/training_images",
@@ -1172,6 +1212,7 @@ def load_padchest_gr_hf(
     split: str = "train",
     streaming: bool = True,
     vision_cache: bool = False,
+    unmapped_fix: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Streams JasonZZ0601/PadChest-GR-Xray with:
@@ -1224,6 +1265,7 @@ def load_padchest_gr_hf(
                 "_seen_pairs": set(),
                 "_explicit_normal": False,
                 "_has_unmapped_abn": False,
+                "_unmapped_parts": [],
             }
             if len(studies) % 100 == 0:
                 print(f"  [PadChest-GR-{split}] {len(studies)} unique studies ({scanned_rows} rows)...", flush=True)
@@ -1258,6 +1300,8 @@ def load_padchest_gr_hf(
             if part.lower() in ("normal", "no finding", "no findings"):
                 continue
             canon = canonicalize_label(part)
+            if not canon and unmapped_fix:
+                canon = PADCHEST_ALIASES.get(part.strip().lower())
             if canon:
                 mapped_any = True
                 if first_box is not None:
@@ -1270,22 +1314,30 @@ def load_padchest_gr_hf(
                     entry["findings"].append({"label": canon, "zone": zone})
             else:
                 entry["_has_unmapped_abn"] = True
+                entry["_unmapped_parts"].append(part)
 
         if not mapped_any and (parts or has_note):
             entry["_has_unmapped_abn"] = True
 
     records: list[dict[str, Any]] = []
     skipped_unmapped = 0
+    padchest_masked = 0
     for entry in studies.values():
         if entry["findings"]:
-            records.append({
+            rec_pc = {
                 "source": entry["source"],
                 "patient_id": entry["patient_id"],
                 "group_id": entry["group_id"],
                 "image_path": entry["image_path"],
                 "findings": entry["findings"],
                 "note": None,
-            })
+            }
+            if unmapped_fix and entry["_unmapped_parts"]:
+                unann = padchest_unannotated_for(entry["_unmapped_parts"], {f["label"] for f in entry["findings"]})
+                if unann:
+                    rec_pc["unannotated_labels"] = unann
+                    padchest_masked += 1
+            records.append(rec_pc)
         elif entry["_explicit_normal"] and not entry["_has_unmapped_abn"]:
             records.append({
                 "source": entry["source"],
@@ -1300,7 +1352,8 @@ def load_padchest_gr_hf(
 
     print(
         f"[Loader] PadChest-GR ({split}): kept {len(records)} clean studies "
-        f"from {scanned_rows} rows (dropped {skipped_unmapped} unmapped-only studies)",
+        f"from {scanned_rows} rows (dropped {skipped_unmapped} unmapped-only studies"
+        + (f"; {padchest_masked} studies with unmapped labels got unannotated classes" if unmapped_fix else "") + ")",
         flush=True,
     )
     return records
@@ -2157,6 +2210,9 @@ def apply_parent_ecm(recs: list[dict[str, Any]]) -> dict[str, int]:
             unc = set(r.get("uncertain_labels") or [])
             if parent in unc:
                 r["uncertain_labels"] = sorted(unc - {parent})
+            unann = set(r.get("unannotated_labels") or [])
+            if parent in unann:  # a positive parent must be trained (Study 5 review fix)
+                r["unannotated_labels"] = sorted(unann - {parent})
         elif child in set(r.get("uncertain_labels") or []) and parent not in labels:
             unc = set(r.get("uncertain_labels") or [])
             if parent not in unc:
@@ -2770,6 +2826,10 @@ def main() -> None:
     parser.add_argument("--chexpert-fresh-after-patient", type=int, default=None,
                         help="Study 3: CheXpert patients numbered above this are 'fresh' (never used before): their "
                              "split family is chexpert-fresh and their validation part is the calibration/gate half.")
+    parser.add_argument("--chexpert-jpeg-cache", action="store_true",
+                        help="Study 5: cache CheXpert as aspect-kept quality-95 JPEG (fits Kaggle's 20 GB output)")
+    parser.add_argument("--padchest-unmapped-fix", action="store_true",
+                        help="Study 5: PadChest aliases + unannotated classes for unmapped labels (STUDY5_PREREG.md)")
     parser.add_argument("--max-chexpert", type=int, default=None,
                         help="Study 2: CheXpert cap (default: --max-per-source).")
     parser.add_argument("--siim-train-negatives", action="store_true",
@@ -2826,6 +2886,7 @@ def main() -> None:
                 u_ones=tuple(x.strip() for x in (args.chexpert_u_ones or "").split(",") if x.strip()),
                 defer_u_ones=bool(args.defer_chexpert_u_ones),
                 fresh_after_patient=args.chexpert_fresh_after_patient,
+                jpeg_cache=args.chexpert_jpeg_cache,
                 max_samples=args.max_chexpert if args.max_chexpert is not None else args.max_per_source,
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
@@ -2837,6 +2898,7 @@ def main() -> None:
                 img_cache_dir=args.img_cache_dir,
                 image_size=args.image_size,
                 vision_cache=args.vision_cache,
+                unmapped_fix=args.padchest_unmapped_fix,
             ))
         if args.siim_pneumo:
             records.extend(load_siim_pneumo_hf(
