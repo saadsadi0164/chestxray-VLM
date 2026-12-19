@@ -55,3 +55,20 @@ masks Edema and Lung Opacity); a positive parent added by the Cardiomegaly->ECM 
 `unannotated_labels`; calibration rejects non-list uncertain/unannotated values cleanly; the data stage fails if
 the session output exceeds 19 GB (Kaggle's ~20 GB save limit). Session 1 runs without a run deadline so the
 build is not cut short to reserve training time.
+
+## Study 5 outcome (recorded 2026-12-19; append-only): FAIL validation, locked test not run
+Data session: train 164,388 rows (52,340 patients), val_select 5,109, val_calib 13,605; 645 PadChest studies got
+unannotated classes; output 13.8 GB. Training: 6/6 epochs over two sessions (resume worked), best epoch 5
+(val_select source-stratified AUROC 0.833; val_calib pooled AUROC 0.814). vision_core.pt sha256 4e422858...4355.
+Report-only single-threshold calibration: FAIL (as in Studies 3-4). The cell stopped there, so the deciding
+recalibration was replayed from vision_calib/val_calib_probabilities.jsonl (sha256 1992766792396b6d7ef309a70c5e1ceceda1d500b4196c6b3d601228c855ed66) with the same
+functions (select_two_stage_crossfit, two_stage_f1_parent_v1, exclude_uncertain=True, suppression < 10):
+**no t on the grid meets both safety limits** (t=2.6: FA 0.279 / NB 0.090; t=2.7: FA 0.231 / NB 0.106;
+t=2.9: FA 0.166 / NB 0.141). FA falls below 0.18 only where normal bias is above 0.10. Without the scoring fix
+the result is the same (macro differs by <= 0.015). Per source at t=2.7: CheXpert FA 0.156 / NB 0.152,
+PadChest-GR FA 0.284 / NB 0.185. Per finding at t=2.9 (FA 0.166): Lung Opacity 0.82, ECM 0.55, Pneumothorax
+0.62, Edema 0.67, Support Devices 0.81, Cardiomegaly 0.58, Atelectasis 0.57, Effusion 0.87, Consolidation 0.41,
+Pneumonia 0.20. Reading: normal and abnormal X-rays separate less cleanly than in Study 4 (the extra CheXpert
+data are report-labelled, mostly inpatient); pneumonia and consolidation did not improve. Per this file's
+decision rule: no locked test; Study 4 remains the research model in the app; no Study 6 without a new owner
+decision.
