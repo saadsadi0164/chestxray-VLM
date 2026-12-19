@@ -72,3 +72,7 @@ Pneumonia 0.20. Reading: normal and abnormal X-rays separate less cleanly than i
 data are report-labelled, mostly inpatient); pneumonia and consolidation did not improve. Per this file's
 decision rule: no locked test; Study 4 remains the research model in the app; no Study 6 without a new owner
 decision.
+
+## Owner decision (2026-12-19)
+Stop here. Study 4 is the final research model (research operating point t = 2.5, `results-2/study4_app/`,
+NOT VALIDATED). No further studies; the locked test stays unused.
