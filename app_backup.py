@@ -210,6 +210,8 @@ def launch(demo, **kw):
     if "css" in inspect.signature(gr.Blocks.launch).parameters:  # Gradio 6+
         kw.setdefault("css", CSS)
         kw.setdefault("theme", gr.themes.Base())
+    kw.setdefault("inbrowser", os.environ.get("CHESTX_OPEN_BROWSER", "1") == "1")  # opens the page when ready
+    kw.setdefault("server_port", int(os.environ.get("CHESTX_PORT", "7860")))
     demo.launch(server_name="127.0.0.1", **kw)
 
 
